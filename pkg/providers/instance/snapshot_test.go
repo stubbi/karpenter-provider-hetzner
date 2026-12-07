@@ -546,3 +546,88 @@ func TestGetForDrift_StaleCopyHasMaximumAge(t *testing.T) {
 		t.Fatalf("the first good refresh must recover with current data: %+v, %v", s, err)
 	}
 }
+
+// A successful refresh after a failed lookup's retry time has passed must not reset the
+// lookup's failure streak (#127 review): with failed GETs at 0, 5, 15, 35 and 75 s and
+// the refresh at 75 s, the fifth failure backs off for 80 s, not 5 s.
+func TestGetForDrift_RefreshAfterRetryDeadlineKeepsFailureStreak(t *testing.T) {
+	client := newCountingServerClient(managedServer(1, 1))
+	client.setGetErr(errors.New("503"))
+	p, clock := newSnapshotProvider(client)
+	ctx := context.Background()
+
+	for _, step := range []time.Duration{0, 5, 10, 20, 40} { // t = 0, 5, 15, 35, 75 s
+		clock.Advance(step * time.Second)
+		_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	}
+	if list, get := client.counts(); list != 2 || get != 5 {
+		t.Fatalf("want 2 lists (t=0, t=75s) and 5 gets, got %d and %d", list, get)
+	}
+
+	clock.Advance(snapshotBackoffMin) // t=80s: a reset streak would retry here
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	clock.Advance(74 * time.Second) // t=154s: refresh, still inside the 80 s backoff
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	if list, get := client.counts(); list != 3 || get != 5 {
+		t.Fatalf("the fifth consecutive failure must back off 80 s across refreshes: want 3 lists and 5 gets, got %d and %d", list, get)
+	}
+	clock.Advance(time.Second) // t=155s: backoff over
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	if _, get := client.counts(); get != 6 {
+		t.Fatalf("after 80 s the lookup must retry: want 6 gets, got %d", get)
+	}
+
+	client.setGetErr(nil)
+	clock.Advance(snapshotBackoffMax)
+	if s, err := p.GetForDrift(ctx, FormatProviderID(99)); err != nil || s != nil {
+		t.Fatalf("recovered lookup: want not-found, got %+v, %v", s, err)
+	}
+	client.setGetErr(errors.New("503"))
+	clock.Advance(DefaultSnapshotTTL)
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	clock.Advance(snapshotBackoffMin)
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	if _, get := client.counts(); get != 9 {
+		t.Fatalf("a recovered lookup starts a new streak with the minimum backoff: want 9 gets, got %d", get)
+	}
+}
+
+// A GET still in flight when the list refreshes keeps its failure and backoff, and
+// checks during the refresh join it rather than starting a second GET (#127 review).
+func TestGetForDrift_LookupInFlightAcrossRefreshKeepsBackoff(t *testing.T) {
+	client := newCountingServerClient(managedServer(1, 1))
+	p, clock := newSnapshotProvider(client)
+	ctx := context.Background()
+	if _, err := p.GetForDrift(ctx, FormatProviderID(1)); err != nil { // t=0: prime the list
+		t.Fatal(err)
+	}
+
+	client.setGetErr(errors.New("503"))
+	client.getGate = make(chan struct{})
+	clock.Advance(59 * time.Second)
+	results := make(chan error, 2)
+	lookup := func() {
+		_, err := p.GetForDrift(ctx, FormatProviderID(99))
+		results <- err
+	}
+	go lookup()
+	client.waitForCounts(t, 1, 1)
+
+	clock.Advance(time.Second) // t=60s: another drift check refreshes the list
+	if _, err := p.GetForDrift(ctx, FormatProviderID(1)); err != nil {
+		t.Fatal(err)
+	}
+	go lookup()
+	time.Sleep(20 * time.Millisecond) // let the second check join the GET in flight
+	close(client.getGate)
+	for i := 0; i < 2; i++ {
+		if err := <-results; err == nil {
+			t.Fatalf("waiter %d: want the GET error", i)
+		}
+	}
+
+	_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+	if list, get := client.counts(); list != 2 || get != 1 {
+		t.Fatalf("a GET failing across a refresh must still back off: want 2 lists and 1 get, got %d and %d", list, get)
+	}
+}

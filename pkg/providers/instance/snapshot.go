@@ -50,12 +50,18 @@ type serverSnapshot struct {
 	retryAt   time.Time
 	lastErr   error
 	inflight  *snapshotRefresh
+	// gen counts successful refreshes; a lookup answer is reused only within the
+	// generation it started in.
+	gen int
 	// lookups holds the live lookup of each ID the list did not contain (a server
-	// created after the refresh, or one without this cluster's labels). A successful
-	// answer, nil meaning "not found", is reused until the next refresh; a failed one
-	// is returned until its retry time, which survives refreshes. Concurrent callers
-	// for one ID share a single in-flight request.
+	// created after the refresh, or one without this cluster's labels): one in flight,
+	// shared by concurrent callers and kept across a refresh, or a successful answer,
+	// nil meaning "not found", reused until the next refresh.
 	lookups map[int64]*serverLookup
+	// lookupFailures holds the consecutive failure streak of each ID whose last lookup
+	// failed. It survives refreshes and is cleared when a lookup succeeds or the ID
+	// appears in the list, so a refresh never resets a lookup's request budget.
+	lookupFailures map[int64]lookupFailure
 }
 
 type snapshotRefresh struct {
@@ -66,11 +72,16 @@ type snapshotRefresh struct {
 // serverLookup is one live GET for an ID missing from the snapshot. Its result fields
 // are written under serverSnapshot.mu before done is closed.
 type serverLookup struct {
-	done     chan struct{}
-	server   *hcloud.Server
-	err      error
-	failures int
-	retryAt  time.Time
+	done   chan struct{}
+	gen    int
+	server *hcloud.Server
+	err    error
+}
+
+type lookupFailure struct {
+	count   int
+	retryAt time.Time
+	err     error
 }
 
 func (l *serverLookup) finished() bool {
@@ -104,18 +115,16 @@ func (s *serverSnapshot) Get(ctx context.Context, id int64) (*hcloud.Server, err
 	l := s.lookups[id]
 	switch {
 	case l == nil:
-		l = s.startLookupLocked(ctx, id, 0)
+		if f, ok := s.lookupFailures[id]; ok && s.nowFn().Before(f.retryAt) {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("server %d lookup backing off until %s: %w", id, f.retryAt.Format(time.RFC3339), f.err)
+		}
+		l = s.startLookupLocked(ctx, id)
 	case !l.finished():
 		// Join the request already in flight.
-	case l.err == nil:
+	default:
 		s.mu.Unlock()
 		return l.server, nil
-	case s.nowFn().Before(l.retryAt):
-		err, retryAt := l.err, l.retryAt
-		s.mu.Unlock()
-		return nil, fmt.Errorf("server %d lookup backing off until %s: %w", id, retryAt.Format(time.RFC3339), err)
-	default:
-		l = s.startLookupLocked(ctx, id, l.failures)
 	}
 	s.mu.Unlock()
 
@@ -128,9 +137,8 @@ func (s *serverSnapshot) Get(ctx context.Context, id int64) (*hcloud.Server, err
 }
 
 // startLookupLocked registers and starts a live lookup of id; s.mu must be held.
-// failures carries the consecutive failure count of the lookup it replaces.
-func (s *serverSnapshot) startLookupLocked(ctx context.Context, id int64, failures int) *serverLookup {
-	l := &serverLookup{done: make(chan struct{}), failures: failures}
+func (s *serverSnapshot) startLookupLocked(ctx context.Context, id int64) *serverLookup {
+	l := &serverLookup{done: make(chan struct{}), gen: s.gen}
 	if s.lookups == nil {
 		s.lookups = map[int64]*serverLookup{}
 	}
@@ -148,13 +156,26 @@ func (s *serverSnapshot) lookup(ctx context.Context, id int64, l *serverLookup) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Failed answers live in lookupFailures only, and an answer from before a refresh
+	// is not reused; either way this lookup leaves the map once its waiters have it.
+	if err != nil || l.gen != s.gen {
+		if s.lookups[id] == l {
+			delete(s.lookups, id)
+		}
+	}
 	if err != nil {
-		l.failures++
-		l.retryAt = s.nowFn().Add(backoffFor(l.failures))
-		l.err = fmt.Errorf("looking up server %d: %w", id, err)
+		f := s.lookupFailures[id]
+		f.count++
+		f.retryAt = s.nowFn().Add(backoffFor(f.count))
+		f.err = fmt.Errorf("looking up server %d: %w", id, err)
+		if s.lookupFailures == nil {
+			s.lookupFailures = map[int64]lookupFailure{}
+		}
+		s.lookupFailures[id] = f
+		l.err = f.err
 	} else {
 		l.server = server
-		l.failures = 0
+		delete(s.lookupFailures, id)
 	}
 	close(l.done)
 }
@@ -237,19 +258,20 @@ func (s *serverSnapshot) refresh(ctx context.Context, call *snapshotRefresh) {
 		s.failures = 0
 		s.retryAt = time.Time{}
 		s.lastErr = nil
-		// Answers belong to the previous snapshot. Failed lookups still in backoff
-		// stay, so a refresh does not reset their request budget; lookups in flight
-		// still answer their waiters but are not reused.
-		var kept map[int64]*serverLookup
+		// Answers belong to the previous snapshot. Lookups in flight stay so new
+		// callers join them; their answers are not reused (see lookup). Failure
+		// streaks stay unless the ID is now listed.
+		s.gen++
 		for id, l := range s.lookups {
-			if l.finished() && l.err != nil && now.Before(l.retryAt) {
-				if kept == nil {
-					kept = map[int64]*serverLookup{}
-				}
-				kept[id] = l
+			if l.finished() {
+				delete(s.lookups, id)
 			}
 		}
-		s.lookups = kept
+		for id := range s.lookupFailures {
+			if _, ok := byID[id]; ok {
+				delete(s.lookupFailures, id)
+			}
+		}
 	}
 	s.inflight = nil
 	close(call.done)
