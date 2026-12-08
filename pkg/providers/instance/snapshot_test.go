@@ -631,3 +631,107 @@ func TestGetForDrift_LookupInFlightAcrossRefreshKeepsBackoff(t *testing.T) {
 		t.Fatalf("a GET failing across a refresh must still back off: want 2 lists and 1 get, got %d and %d", list, get)
 	}
 }
+
+func lookupFailureCount(p *Provider) int {
+	p.snapshot.mu.Lock()
+	defer p.snapshot.mu.Unlock()
+	return len(p.snapshot.lookupFailures)
+}
+
+// A failure record for an ID nobody checks any more (its NodeClaim is gone) is dropped
+// once it has been idle for lookupFailureIdle, and the ID recovers normally if it is
+// checked again (#131).
+func TestGetForDrift_RetiredLookupFailureExpires(t *testing.T) {
+	client := newCountingServerClient(managedServer(1, 1))
+	client.setGetErr(errors.New("503"))
+	p, clock := newSnapshotProvider(client)
+	ctx := context.Background()
+	if _, err := p.GetForDrift(ctx, FormatProviderID(99)); err == nil {
+		t.Fatal("want the GET error")
+	}
+
+	// Only other nodes are checked from now on; each check past the TTL refreshes.
+	start := clock.Now()
+	for clock.Now().Sub(start) < lookupFailureIdle-DefaultSnapshotTTL {
+		clock.Advance(DefaultSnapshotTTL)
+		if _, err := p.GetForDrift(ctx, FormatProviderID(1)); err != nil {
+			t.Fatal(err)
+		}
+		if n := lookupFailureCount(p); n != 1 {
+			t.Fatalf("a failure idle for %s must be kept, %d records", clock.Now().Sub(start), n)
+		}
+	}
+	clock.Advance(2 * DefaultSnapshotTTL)
+	if _, err := p.GetForDrift(ctx, FormatProviderID(1)); err != nil {
+		t.Fatal(err)
+	}
+	if n := lookupFailureCount(p); n != 0 {
+		t.Fatalf("a retired ID's failure must expire after %s idle, %d records left", lookupFailureIdle, n)
+	}
+
+	client.setGetErr(nil)
+	_, before := client.counts()
+	if s, err := p.GetForDrift(ctx, FormatProviderID(99)); err != nil || s != nil {
+		t.Fatalf("an expired ID checked again must look up live: %+v, %v", s, err)
+	}
+	if _, get := client.counts(); get != before+1 {
+		t.Fatalf("want one live GET for the returning ID, got %d", get-before)
+	}
+}
+
+// An ID that keeps failing and keeps being checked never loses its failure streak,
+// however long it fails (#131 must not undo the #127 review fix). It is checked at
+// core's slowest retry cadence for a failed drift check (controller-runtime's default
+// per-item backoff cap), with only the snapshot refreshes of other nodes in between.
+func TestGetForDrift_ActiveFailingLookupKeepsStreakPastIdle(t *testing.T) {
+	client := newCountingServerClient(managedServer(1, 1))
+	client.setGetErr(errors.New("503"))
+	p, clock := newSnapshotProvider(client)
+	ctx := context.Background()
+
+	const coreRetryCap = 1000 * time.Second
+	for elapsed := time.Duration(0); elapsed < 8*lookupFailureIdle; elapsed += coreRetryCap {
+		_, _ = p.GetForDrift(ctx, FormatProviderID(99))
+		for step := time.Duration(0); step < coreRetryCap; step += DefaultSnapshotTTL {
+			clock.Advance(DefaultSnapshotTTL)
+			_, _ = p.GetForDrift(ctx, FormatProviderID(1))
+		}
+	}
+	_, get := client.counts()
+	p.snapshot.mu.Lock()
+	f, ok := p.snapshot.lookupFailures[99]
+	p.snapshot.mu.Unlock()
+	if !ok || f.count != get {
+		t.Fatalf("the streak of an ID checked every 1000 s must survive: record %+v (present %v), %d gets", f, ok, get)
+	}
+	if want := int(8 * lookupFailureIdle / coreRetryCap); get < want {
+		t.Fatalf("each check after the deadline must retry: want at least %d gets, got %d", want, get)
+	}
+}
+
+// Under steady churn, where IDs fail once and are never checked again, the retained
+// failure records stay bounded by the churn rate, not by uptime (#131).
+func TestGetForDrift_LookupFailuresBoundedUnderChurn(t *testing.T) {
+	client := newCountingServerClient(managedServer(1, 1))
+	client.setGetErr(errors.New("503"))
+	p, clock := newSnapshotProvider(client)
+	ctx := context.Background()
+
+	const perMinute = 10
+	maxRetained, next := 0, int64(1000)
+	for minute := 0; minute < 24*60; minute++ {
+		for i := 0; i < perMinute; i++ {
+			_, _ = p.GetForDrift(ctx, FormatProviderID(next))
+			next++
+		}
+		if n := lookupFailureCount(p); n > maxRetained {
+			maxRetained = n
+		}
+		clock.Advance(time.Minute)
+	}
+	bound := perMinute * int((lookupFailureIdle+DefaultSnapshotTTL)/time.Minute+1)
+	t.Logf("max retained failure records over 24h at %d new failing IDs/min: %d (bound %d)", perMinute, maxRetained, bound)
+	if maxRetained > bound {
+		t.Fatalf("retained failure records must stay bounded: max %d, bound %d", maxRetained, bound)
+	}
+}
