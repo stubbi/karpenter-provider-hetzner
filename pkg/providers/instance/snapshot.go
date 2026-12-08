@@ -30,6 +30,13 @@ const (
 	// a 429 does not turn every pod event into another request.
 	snapshotBackoffMin = 5 * time.Second
 	snapshotBackoffMax = 5 * time.Minute
+	// lookupFailureIdle bounds how long a lookup's failure streak is kept once its retry
+	// deadline has passed without a new lookup, i.e. once no drift check asks for the ID
+	// any more (its NodeClaim is gone). Core retries a failed drift check within
+	// controller-runtime's default per-item backoff cap of 1000 s, and pod events add
+	// more checks, so the next lookup of an ID still checked moves its deadline long
+	// before it is this far in the past.
+	lookupFailureIdle = 30 * time.Minute
 )
 
 // serverSnapshot is a cluster-scoped, TTL-bounded copy of the servers List returns.
@@ -59,8 +66,9 @@ type serverSnapshot struct {
 	// nil meaning "not found", reused until the next refresh.
 	lookups map[int64]*serverLookup
 	// lookupFailures holds the consecutive failure streak of each ID whose last lookup
-	// failed. It survives refreshes and is cleared when a lookup succeeds or the ID
-	// appears in the list, so a refresh never resets a lookup's request budget.
+	// failed. It survives refreshes and is cleared when a lookup succeeds, the ID
+	// appears in the list, or its retry deadline is lookupFailureIdle in the past, so a
+	// refresh never resets the request budget of an ID that is still checked.
 	lookupFailures map[int64]lookupFailure
 }
 
@@ -260,15 +268,16 @@ func (s *serverSnapshot) refresh(ctx context.Context, call *snapshotRefresh) {
 		s.lastErr = nil
 		// Answers belong to the previous snapshot. Lookups in flight stay so new
 		// callers join them; their answers are not reused (see lookup). Failure
-		// streaks stay unless the ID is now listed.
+		// streaks stay unless the ID is now listed or its retry deadline passed
+		// lookupFailureIdle ago with no new lookup.
 		s.gen++
 		for id, l := range s.lookups {
 			if l.finished() {
 				delete(s.lookups, id)
 			}
 		}
-		for id := range s.lookupFailures {
-			if _, ok := byID[id]; ok {
+		for id, f := range s.lookupFailures {
+			if _, listed := byID[id]; listed || now.Sub(f.retryAt) >= lookupFailureIdle {
 				delete(s.lookupFailures, id)
 			}
 		}
