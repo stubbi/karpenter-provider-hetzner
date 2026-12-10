@@ -135,7 +135,8 @@ func TestCreate_SubmissionBudgetDoesNotCancelBootWait(t *testing.T) {
 }
 
 // A cancelled caller context still ends the boot wait: the wait is detached from
-// the submission budget, not from the caller.
+// the submission budget, not from the caller. The accepted server is still
+// returned (#133).
 func TestCreate_CallerCancellationStillEndsBootWait(t *testing.T) {
 	c := &ctxServerClient{mockServerClient: newMockServerClient()}
 	c.action = &hcloud.Action{ID: 1}
@@ -145,9 +146,9 @@ func TestCreate_CallerCancellationStillEndsBootWait(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	_, err := p.Create(ctx, CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
+	server, err := p.Create(ctx, CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+	if err != nil || server == nil {
+		t.Fatalf("Create = (%v, %v), want the accepted server and no error", server, err)
 	}
 }
 
@@ -186,14 +187,25 @@ func TestBudgets_HungCallsReturnOnTheirBudget(t *testing.T) {
 	run("list", func() error { _, err := p.List(context.Background()); return err })
 	run("delete", func() error { return p.Delete(context.Background(), FormatProviderID(1)) })
 
+	// A hung boot wait ends on its budget too, and returns the accepted server
+	// rather than an error (#133).
 	booting := &ctxServerClient{mockServerClient: newMockServerClient()}
 	booting.action = &hcloud.Action{ID: 1}
+	var waitErr error
 	pw := NewProviderWithWaiter(booting, "test-cluster", funcWaiter(func(ctx context.Context) error {
 		<-ctx.Done()
-		return ctx.Err()
+		waitErr = ctx.Err()
+		return waitErr
 	})).WithBudgets(small)
-	run("boot wait", func() error {
-		_, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
-		return err
-	})
+	start := time.Now()
+	server, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+	if err != nil || server == nil {
+		t.Errorf("boot wait: Create = (%v, %v), want the accepted server and no error", server, err)
+	}
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Errorf("boot wait: wait ended with %v, want its deadline", waitErr)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("boot wait: returned after %s, not on its 50ms budget", d)
+	}
 }

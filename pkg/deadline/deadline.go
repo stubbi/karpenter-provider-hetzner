@@ -39,9 +39,9 @@ const (
 	// the caller's context, not from the submission context, so a slow
 	// submission cannot eat into the boot and the submission deadline can never
 	// cancel a server that already exists. Hetzner create actions complete in
-	// well under two minutes in practice; ten minutes leaves wide headroom while
-	// staying below core's 15-minute registration TTL, after which the NodeClaim
-	// is deleted anyway.
+	// well under two minutes in practice; ten minutes leaves wide headroom. The
+	// budget only bounds how long the launch blocks: a wait that ends without the
+	// actions completing still returns the accepted server (#133).
 	BootWait = 10 * time.Minute
 )
 

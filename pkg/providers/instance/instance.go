@@ -146,6 +146,23 @@ func errorCode(err error) string {
 	return "other"
 }
 
+// waitFailureReason labels why a create action wait ended early: "failed" only
+// when an action itself reported an error, "error" when polling the actions
+// failed (rate limit, 5xx), which says nothing about the server.
+func waitFailureReason(err error) string {
+	var actionErr hcloud.ActionError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &actionErr):
+		return "failed"
+	default:
+		return "error"
+	}
+}
+
 // findForNodeClaim returns the server this cluster already created for a
 // NodeClaim, or nil. Every server carries the karpenter.sh/nodeclaim label, so a
 // create that is retried after hcloud accepted it -- the action wait failed, the
@@ -319,7 +336,16 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 			waitCtx, cancelWait := context.WithTimeout(ctx, p.budgets.BootWait)
 			defer cancelWait()
 			if err := p.waiter.WaitFor(waitCtx, actions...); err != nil {
-				return nil, fmt.Errorf("waiting for server %q create actions: %w", opts.Name, err)
+				// hcloud accepted the server, so return it whatever the wait says. An
+				// error here would leave it with no provider ID on the NodeClaim, and
+				// core deletes a NodeClaim that has not launched within LaunchTimeout
+				// without ever calling Delete (#133). Once recorded, a server that
+				// never boots is removed through the registration timeout and the
+				// NodeClaim finalizer. A retry would adopt this same server anyway.
+				log.Error(err, "create actions did not complete; returning the accepted server",
+					"name", opts.Name, "serverID", result.Server.ID)
+				metrics.RecordServerCreateWaitFailure(waitFailureReason(err))
+				return result.Server, nil
 			}
 		}
 	}

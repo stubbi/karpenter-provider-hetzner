@@ -143,3 +143,12 @@ func TestRecordServerDeleteError_CountsByCode(t *testing.T) {
 		t.Errorf("server_delete_errors_total{code=protected}: before=%v after=%v, want +1", before, after)
 	}
 }
+
+func TestRecordServerCreateWaitFailure_CountsByReason(t *testing.T) {
+	before := counterValue(t, "karpenter_hetzner_server_create_wait_failures_total", "reason", "timeout")
+	metrics.RecordServerCreateWaitFailure("timeout")
+	after := counterValue(t, "karpenter_hetzner_server_create_wait_failures_total", "reason", "timeout")
+	if after != before+1 {
+		t.Errorf("server_create_wait_failures_total{reason=timeout}: before=%v after=%v, want +1", before, after)
+	}
+}
