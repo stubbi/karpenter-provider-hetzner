@@ -145,17 +145,12 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 			}
 			node = matches[0]
 		}
-		deleting := s.Status == hcloud.ServerStatusDeleting
-		if deleting && node == nil {
-			continue
-		}
-
-		if _, ok, err := c.recheck(ctx, nodeClaim, node); err != nil {
-			return reconciler.Result{}, err
-		} else if !ok {
-			continue
-		}
-		if !deleting {
+		if s.Status != hcloud.ServerStatusDeleting {
+			if _, ok, err := c.recheck(ctx, nodeClaim, node); err != nil {
+				return reconciler.Result{}, err
+			} else if !ok {
+				continue
+			}
 			log.Info("reclaiming orphaned server: its nodeclaim no longer exists and karpenter never registered it",
 				"serverID", s.ID, "name", s.Name, "nodeClaim", nodeClaim, "age", now.Sub(s.Created).Round(time.Second).String())
 			if err := c.instances.Delete(ctx, providerID); err != nil && !karpcp.IsNodeClaimNotFoundError(err) {
@@ -178,7 +173,10 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 			continue
 		}
 		err = c.kubeClient.Delete(ctx, live, client.Preconditions{UID: &live.UID, ResourceVersion: &live.ResourceVersion})
-		if err != nil && !apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
 			log.Error(err, "deleting the unregistered node of a reclaimed server", "node", live.Name, "serverID", s.ID)
 			continue
 		}
