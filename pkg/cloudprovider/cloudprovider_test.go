@@ -15,6 +15,8 @@ import (
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 
 	apiv1 "github.com/paperclipinc/karpenter-provider-hetzner/pkg/apis/v1"
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/cloudprovider"
@@ -50,6 +52,22 @@ func TestRepairPolicies(t *testing.T) {
 	policies := cp.RepairPolicies()
 	if len(policies) != 2 {
 		t.Fatalf("RepairPolicies() returned %d policies, want 2", len(policies))
+	}
+}
+
+// Core validates repair policies when node repair is enabled, and the
+// controller refuses to start with an invalid set.
+func TestRepairPolicies_AcceptedByCoreWithNodeRepair(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{FeatureGates: options.FeatureGates{NodeRepair: true}})
+	matcher, err := health.NewRepairPolicyMatcher(ctx, newTestCloudProvider())
+	if err != nil || matcher == nil {
+		t.Fatalf("NewRepairPolicyMatcher = (%v, %v), want a matcher", matcher, err)
+	}
+}
+
+func TestReboot_NotImplemented(t *testing.T) {
+	if err := newTestCloudProvider().Reboot(context.Background(), nil, "op"); !karpcp.IsNodeRebootNotImplementedError(err) {
+		t.Fatalf("Reboot = %v, want a NodeRebootNotImplementedError", err)
 	}
 }
 
