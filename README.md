@@ -246,7 +246,9 @@ How a failed server create is handled depends on what the hcloud error means:
 | `no_subnet_available` | The NodeClass network has no subnet in that location's network zone. `Launched` shows reason `NoSubnetAvailable`. |
 | anything else (rate limits, 5xx, `placement_error`, `uniqueness_error`) | Retried. |
 
-Failed creates and deletes are counted by hcloud error code in `karpenter_hetzner_server_create_errors_total{code}` and `karpenter_hetzner_server_delete_errors_total{code}`. A create whose action wait ends without the actions completing still returns the server and is counted in `karpenter_hetzner_server_create_wait_failures_total{reason}` (`timeout`; `canceled`; `failed`, an action reported an error; `error`, polling the actions failed). If a delete fails with `protected`, delete protection was turned on outside Karpenter. The NodeClaim stays terminating until someone removes it.
+Failed creates and deletes are counted by hcloud error code in `karpenter_hetzner_server_create_errors_total{code}` and `karpenter_hetzner_server_delete_errors_total{code}`. If a delete fails with `protected`, delete protection was turned on outside Karpenter. The NodeClaim stays terminating until someone removes it.
+
+Once hcloud accepts a create, `Create` returns the server even if waiting for its actions times out, is cancelled or reports a failed action. The NodeClaim records it, or adopts it on the next reconcile if the status write failed too. A failed boot therefore does not show up as a launch error. The NodeClaim is `Launched`, and if no Node joins, Karpenter core deletes it at its 15-minute registration timeout; the finalizer then deletes the server, or finds it already gone. These waits are counted in `karpenter_hetzner_server_create_wait_failures_total{reason}`: `timeout`, `canceled`, `failed` (an action reported an error) or `error` (polling the actions failed).
 
 ## Cost notes
 
