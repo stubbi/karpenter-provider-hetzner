@@ -130,6 +130,15 @@ keep the controller available). Configs that would block all voluntary drains
 (`minAvailable >= replicas` or `maxUnavailable: 0`) are rejected by design —
 checked at install/upgrade, so runtime scaling is the operator's responsibility.
 
+## Opt-in core features that need extra RBAC
+
+The ClusterRole covers Karpenter core's defaults. Two opt-in settings need permissions it does not grant; add them in your own ClusterRole bound to the controller's ServiceAccount:
+
+| Setting (via `args`) | Extra permission | Without it |
+|---|---|---|
+| `--feature-gates=PodDeletionCostManagement=true` | `patch` on `pods` | the controller cannot set `controller.kubernetes.io/pod-deletion-cost` |
+| `--scheduler-config` with `podTopologySpread.defaultConstraints` | `list`, `watch` on `services` | default spread constraints ignore Service selectors and use only the pod's owner |
+
 ## Prometheus Operator integration
 
 When `serviceMonitor.enabled=true` the chart creates:

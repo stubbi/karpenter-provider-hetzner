@@ -1,6 +1,6 @@
 module github.com/paperclipinc/karpenter-provider-hetzner
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/awslabs/operatorpkg v0.0.0-20261002163259-5e8ed3699dea
