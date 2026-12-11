@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/lifecycle"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolhealth"
 
@@ -102,7 +103,8 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 // restart replaces the lifecycle controller, dropping what core keeps in memory
 // (its launch cache), as a controller restart or leader handover does.
 func (h *lifecycleHarness) restart() {
-	h.ctrl = lifecycle.NewController(h.clk, h.kube, h.cp, events.NewRecorder(record.NewFakeRecorder(100)), nodepoolhealth.NewState(), nil)
+	cluster := state.NewCluster(h.clk, h.kube, h.cp)
+	h.ctrl = lifecycle.NewController(h.clk, h.kube, h.cp, events.NewRecorder(record.NewFakeRecorder(100)), cluster, nodepoolhealth.NewState(), nil)
 }
 
 // reconcile runs one lifecycle reconcile and reports whether the NodeClaim
