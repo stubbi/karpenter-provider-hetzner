@@ -85,8 +85,11 @@ func TestReboot_NotImplemented(t *testing.T) {
 type fakeServerClient struct {
 	servers   map[int64]*hcloud.Server
 	createErr error
-	nextID    int64
-	lastOpts  hcloud.ServerCreateOpts
+	// withAction makes Create return a create action, so a provider with a
+	// waiter waits on it.
+	withAction bool
+	nextID     int64
+	lastOpts   hcloud.ServerCreateOpts
 	// getCalls and listCalls count API reads, for request-budget tests.
 	getCalls  int
 	listCalls int
@@ -111,7 +114,11 @@ func (f *fakeServerClient) Create(_ context.Context, opts hcloud.ServerCreateOpt
 	f.nextID++
 	s := &hcloud.Server{ID: id, Name: opts.Name, Labels: opts.Labels, ServerType: opts.ServerType, Location: opts.Location}
 	f.servers[id] = s
-	return hcloud.ServerCreateResult{Server: s}, nil, nil
+	res := hcloud.ServerCreateResult{Server: s}
+	if f.withAction {
+		res.Action = &hcloud.Action{ID: id}
+	}
+	return res, nil, nil
 }
 
 func (f *fakeServerClient) DeleteWithResult(_ context.Context, server *hcloud.Server) (*hcloud.ServerDeleteResult, *hcloud.Response, error) {
