@@ -53,6 +53,13 @@ func TestRepairPolicies(t *testing.T) {
 	if len(policies) != 2 {
 		t.Fatalf("RepairPolicies() returned %d policies, want 2", len(policies))
 	}
+	// Repairs replace the node without draining it, as in core 1.14.
+	for _, p := range policies {
+		if p.Action != karpcp.ReplaceNode || p.TerminationGracePeriod == nil || *p.TerminationGracePeriod != 0 {
+			t.Errorf("policy %s=%s: action %q, grace period %v; want ReplaceNode with no drain",
+				p.ConditionType, p.ConditionStatus, p.Action, p.TerminationGracePeriod)
+		}
+	}
 }
 
 // Core validates repair policies when node repair is enabled, and the

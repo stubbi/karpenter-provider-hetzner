@@ -70,8 +70,8 @@ func main() {
 	// Wrap with the overlay decorator (required by NewControllers).
 	cloudProvider := overlay.Decorate(baseCloudProvider, op.GetClient(), op.InstanceTypeStore)
 
-	// Node repair needs a valid policy set; fail at startup rather than run
-	// without it.
+	// With the NodeRepair gate on, core rejects an invalid repair policy set;
+	// exit rather than start without repair.
 	repairPolicyMatcher, err := health.NewRepairPolicyMatcher(ctx, cloudProvider)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "invalid repair policies")

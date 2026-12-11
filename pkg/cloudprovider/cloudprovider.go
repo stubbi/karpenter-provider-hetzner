@@ -86,10 +86,9 @@ func (cp *CloudProvider) GetSupportedNodeClasses() []status.Object {
 }
 
 // RepairPolicies returns the repair policies for unhealthy nodes: a Node not
-// Ready for 5 minutes is replaced without waiting for a drain, as core did
-// before policies had actions and grace periods. Core requires exactly one
-// policy without a ReasonRegex (the fallback), so Ready=Unknown matches any
-// reason explicitly.
+// Ready for 5 minutes is replaced, and its pods are not drained, as in core
+// 1.14. Core requires exactly one policy without a ReasonRegex (the fallback),
+// so Ready=Unknown matches any reason explicitly.
 func (cp *CloudProvider) RepairPolicies() []karpcp.RepairPolicy {
 	forceful := time.Duration(0)
 	return []karpcp.RepairPolicy{
