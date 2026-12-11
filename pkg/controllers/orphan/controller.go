@@ -78,15 +78,12 @@ func (c *Controller) Name() string { return "instance.orphan" }
 //   - no NodeClaim of that name exists;
 //   - no Node with its provider ID carries karpenter.sh/registered. Core sets
 //     that label when it registers a Node, so it protects a working fleet if
-//     NodeClaims are lost wholesale (#53), Ready or not. A Node without it
-//     joined without a NodeClaim and is deleted after the server.
+//     NodeClaims are lost wholesale (#53), Ready or not. A Node without it has
+//     no NodeClaim to register it, and is deleted once hcloud accepts the
+//     server delete.
 //
-// More than one Node with the same provider ID is ambiguous and protects the
-// server. The NodeClaim and Node are read again, past the cache, right before
-// the delete, and the Node is deleted only if it is unchanged since then. If
-// the server delete fails, the Node is left alone. A server already deleting is
-// not deleted again, but its Node still is, so a failed Node delete is retried
-// on the next sweep.
+// Several Nodes with one provider ID protect the server. Every delete is
+// preceded by a recheck past the cache.
 //
 // Any read failure aborts the sweep without deleting anything further.
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
@@ -136,24 +133,29 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		if claimed[nodeClaim] {
 			continue
 		}
-		var node *corev1.Node
-		switch matches := nodesByID[providerID]; len(matches) {
-		case 0:
-		case 1:
-			node = matches[0]
-		default:
+		matches := nodesByID[providerID]
+		if len(matches) > 1 {
 			log.Info("not reclaiming server: several Nodes have its provider ID", "serverID", s.ID, "providerID", providerID)
 			continue
 		}
-
-		node, ok, err := c.recheck(ctx, nodeClaim, providerID, node)
-		if err != nil {
-			return reconciler.Result{}, err
+		var node *corev1.Node
+		if len(matches) == 1 {
+			if isRegistered(matches[0]) {
+				continue
+			}
+			node = matches[0]
 		}
-		if !ok {
+		deleting := s.Status == hcloud.ServerStatusDeleting
+		if deleting && node == nil {
 			continue
 		}
-		if s.Status != hcloud.ServerStatusDeleting {
+
+		if _, ok, err := c.recheck(ctx, nodeClaim, node); err != nil {
+			return reconciler.Result{}, err
+		} else if !ok {
+			continue
+		}
+		if !deleting {
 			log.Info("reclaiming orphaned server: its nodeclaim no longer exists and karpenter never registered it",
 				"serverID", s.ID, "name", s.Name, "nodeClaim", nodeClaim, "age", now.Sub(s.Created).Round(time.Second).String())
 			if err := c.instances.Delete(ctx, providerID); err != nil && !karpcp.IsNodeClaimNotFoundError(err) {
@@ -162,9 +164,25 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 			}
 			metrics.RecordOrphanReclaimed()
 		}
-		if node != nil {
-			c.deleteNode(ctx, node, s.ID)
+		if node == nil {
+			continue
 		}
+		// Read the Node again for the delete's precondition: the server delete
+		// may have taken a while. A server already deleting gets here on later
+		// sweeps, so a failed Node delete is retried while hcloud still lists it.
+		live, ok, err := c.recheck(ctx, nodeClaim, node)
+		if err != nil {
+			return reconciler.Result{}, err
+		}
+		if !ok || live == nil {
+			continue
+		}
+		err = c.kubeClient.Delete(ctx, live, client.Preconditions{UID: &live.UID, ResourceVersion: &live.ResourceVersion})
+		if err != nil && !apierrors.IsNotFound(err) {
+			log.Error(err, "deleting the unregistered node of a reclaimed server", "node", live.Name, "serverID", s.ID)
+			continue
+		}
+		log.Info("deleted the unregistered node of a reclaimed server", "node", live.Name, "serverID", s.ID)
 	}
 	return reconciler.Result{RequeueAfter: interval}, nil
 }
@@ -176,10 +194,9 @@ func isRegistered(n *corev1.Node) bool {
 }
 
 // recheck reads the NodeClaim and Node again past the cache. It reports false
-// if the NodeClaim exists, the Node is registered, or the Node changed identity
-// or provider ID since the sweep's list. It returns the Node as read now, or nil
-// if it is gone.
-func (c *Controller) recheck(ctx context.Context, nodeClaim, providerID string, node *corev1.Node) (*corev1.Node, bool, error) {
+// if the NodeClaim exists, or the Node is registered or was replaced since the
+// sweep's list. It returns the Node as read now, or nil if it is gone.
+func (c *Controller) recheck(ctx context.Context, nodeClaim string, node *corev1.Node) (*corev1.Node, bool, error) {
 	err := c.apiReader.Get(ctx, client.ObjectKey{Name: nodeClaim}, &karpv1.NodeClaim{})
 	if err == nil {
 		return nil, false, nil
@@ -196,23 +213,10 @@ func (c *Controller) recheck(ctx context.Context, nodeClaim, providerID string, 
 	} else if err != nil {
 		return nil, false, fmt.Errorf("rechecking node %q: %w", node.Name, err)
 	}
-	if live.UID != node.UID || live.Spec.ProviderID != providerID || isRegistered(live) {
+	if live.UID != node.UID || isRegistered(live) {
 		return nil, false, nil
 	}
 	return live, true, nil
-}
-
-// deleteNode deletes the unregistered Node of a reclaimed server, only if it is
-// still the version the recheck read. A Node already gone counts as deleted; a
-// changed one is left for the next sweep to judge.
-func (c *Controller) deleteNode(ctx context.Context, node *corev1.Node, serverID int64) {
-	log := logf.FromContext(ctx).WithName(c.Name())
-	err := c.kubeClient.Delete(ctx, node, client.Preconditions{UID: &node.UID, ResourceVersion: &node.ResourceVersion})
-	if err != nil && !apierrors.IsNotFound(err) {
-		log.Error(err, "deleting the unregistered node of a reclaimed server", "node", node.Name, "serverID", serverID)
-		return
-	}
-	log.Info("deleted the unregistered node of a reclaimed server", "node", node.Name, "serverID", serverID)
 }
 
 // Register wires the controller into the manager as a singleton loop.

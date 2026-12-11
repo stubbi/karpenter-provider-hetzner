@@ -30,15 +30,15 @@ hcloud:
   apiTimeout: 30s
 
 # orphanGC reclaims Hetzner servers this cluster created for a NodeClaim that no
-# longer exists and that Karpenter never registered as a Node (its unregistered
-# Node, if it joined, is deleted too) -- e.g. a create that hcloud
-# accepted but whose provider ID was never recorded because the controller was
-# restarted mid-boot. Only servers labelled with this cluster's CLUSTER_NAME AND a
-# karpenter.sh/nodeclaim label are ever considered, and only once older than
-# gracePeriod (minimum 15m, which is core's registration timeout). Servers without
-# the nodeclaim label are never touched. Two clusters must never share a
-# clusterName in one Hetzner project: each would treat the other's servers as its
-# own.
+# longer exists and that Karpenter never registered as a Node -- e.g. a create
+# that hcloud accepted but whose provider ID was never recorded because the
+# controller was restarted mid-boot. If such a server joined anyway, its
+# unregistered Node is deleted with it. Only servers labelled with this
+# cluster's CLUSTER_NAME AND a karpenter.sh/nodeclaim label are ever considered,
+# and only once older than gracePeriod (minimum 15m, which is core's
+# registration timeout). Servers without the nodeclaim label are never touched.
+# Two clusters must never share a clusterName in one Hetzner project: each would
+# treat the other's servers as its own.
 orphanGC:
   enabled: true
   gracePeriod: 30m

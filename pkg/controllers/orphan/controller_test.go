@@ -31,6 +31,7 @@ type fakeInstances struct {
 	servers   []*hcloud.Server
 	listErr   error
 	deleteErr error
+	onDelete  func()
 	deleted   []string
 }
 
@@ -40,6 +41,9 @@ func (f *fakeInstances) List(context.Context) ([]*hcloud.Server, error) { return
 // deleting.
 func (f *fakeInstances) Delete(_ context.Context, providerID string) error {
 	f.deleted = append(f.deleted, providerID)
+	if f.onDelete != nil {
+		f.onDelete()
+	}
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -59,10 +63,17 @@ func server(id int64, nodeClaim string, age time.Duration) *hcloud.Server {
 	return &hcloud.Server{ID: id, Name: nodeClaim, Labels: labels, Created: now.Add(-age), Status: hcloud.ServerStatusRunning}
 }
 
+// fakeKube returns a fake API server holding objs.
+func fakeKube(objs ...client.Object) client.WithWatch {
+	// Importing karpv1 registers NodeClaim into client-go's scheme.
+	return fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(objs...).Build()
+}
+
+// newController reads and writes one fake API server; tests that need the
+// cache and the live reader to disagree replace apiReader.
 func newController(t *testing.T, inst *fakeInstances, objs ...client.Object) *Controller {
 	t.Helper()
-	// Importing karpv1 registers NodeClaim into client-go's scheme.
-	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(objs...).Build()
+	kube := fakeKube(objs...)
 	return NewController(kube, kube, inst, grace, func() time.Time { return now })
 }
 
@@ -89,13 +100,6 @@ func nodeExists(t *testing.T, c *Controller, name string) bool {
 		t.Fatal(err)
 	}
 	return err == nil
-}
-
-func sweep(t *testing.T, c *Controller) {
-	t.Helper()
-	if _, err := c.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // TestReconcile_ReclaimsOnlyOrphans covers every branch of the ownership test in
@@ -168,7 +172,9 @@ func TestReconcile_NothingOldEnoughSkipsKubeReads(t *testing.T) {
 func TestReconcile_UnregisteredNodeDoesNotProtectOrphan(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "lost-claim", 2*time.Hour)}}
 	c := newController(t, inst, node("lost-claim", 1, false))
-	sweep(t, c)
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if len(inst.deleted) != 1 || inst.deleted[0] != instance.FormatProviderID(1) {
 		t.Errorf("deleted %v, want the orphan %s reclaimed", inst.deleted, instance.FormatProviderID(1))
 	}
@@ -178,13 +184,21 @@ func TestReconcile_UnregisteredNodeDoesNotProtectOrphan(t *testing.T) {
 }
 
 // TestReconcile_RegisteredNodesSurviveNodeClaimLoss is the #53 guard: with every
-// NodeClaim gone, registered Nodes keep their servers, Ready or not.
+// NodeClaim gone, registered Nodes keep their servers, Ready or not, without a
+// live read per server on every sweep.
 func TestReconcile_RegisteredNodesSurviveNodeClaimLoss(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "a", 2*time.Hour), server(2, "b", 2*time.Hour)}}
 	notReady := node("b", 2, true)
 	notReady.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 	c := newController(t, inst, node("a", 1, true), notReady)
-	sweep(t, c)
+	c.apiReader = interceptor.NewClient(fakeKube(), interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("unexpected live read")
+		},
+	})
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if len(inst.deleted) != 0 || !nodeExists(t, c, "a") || !nodeExists(t, c, "b") {
 		t.Errorf("deleted %v; registered Nodes must keep their servers", inst.deleted)
 	}
@@ -195,7 +209,9 @@ func TestReconcile_RegisteredNodesSurviveNodeClaimLoss(t *testing.T) {
 func TestReconcile_NodeClaimProtectsPendingRegistration(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "pending", 2*time.Hour)}}
 	c := newController(t, inst, &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending"}}, node("pending", 1, false))
-	sweep(t, c)
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if len(inst.deleted) != 0 || !nodeExists(t, c, "pending") {
 		t.Errorf("deleted %v; an existing NodeClaim must protect its server and Node", inst.deleted)
 	}
@@ -206,7 +222,9 @@ func TestReconcile_NodeClaimProtectsPendingRegistration(t *testing.T) {
 func TestReconcile_DuplicateProviderIDFailsClosed(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "dup", 2*time.Hour)}}
 	c := newController(t, inst, node("dup", 1, false), node("dup-2", 1, false))
-	sweep(t, c)
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if len(inst.deleted) != 0 || !nodeExists(t, c, "dup") || !nodeExists(t, c, "dup-2") {
 		t.Errorf("deleted %v with two Nodes on one provider ID", inst.deleted)
 	}
@@ -218,17 +236,17 @@ func TestReconcile_RechecksBeforeDeleting(t *testing.T) {
 	replaced := node("n", 1, false)
 	replaced.UID = "uid-new"
 	for name, live := range map[string][]client.Object{
-		"NodeClaim created since":  {&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false)},
-		"Node registered since":    {node("n", 1, true)},
-		"Node replaced since":      {replaced},
-		"Node provider ID changed": {node("n", 2, false)},
+		"NodeClaim created since": {&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false)},
+		"Node registered since":   {node("n", 1, true)},
+		"Node replaced since":     {replaced},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
-			cached := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
-			reader := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(live...).Build()
-			c := NewController(cached, reader, inst, grace, func() time.Time { return now })
-			sweep(t, c)
+			c := newController(t, inst, node("n", 1, false))
+			c.apiReader = fakeKube(live...)
+			if _, err := c.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
 				t.Errorf("deleted %v after the live read disagreed with the cache", inst.deleted)
 			}
@@ -239,13 +257,12 @@ func TestReconcile_RechecksBeforeDeleting(t *testing.T) {
 // TestReconcile_RecheckFailureDeletesNothing: a failed live read aborts the sweep.
 func TestReconcile_RecheckFailureDeletesNothing(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
-	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
-	reader := interceptor.NewClient(kube, interceptor.Funcs{
+	c := newController(t, inst, node("n", 1, false))
+	c.apiReader = interceptor.NewClient(fakeKube(), interceptor.Funcs{
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 			return errors.New("apiserver unavailable")
 		},
 	})
-	c := NewController(kube, reader, inst, grace, func() time.Time { return now })
 	if _, err := c.Reconcile(context.Background()); err == nil {
 		t.Fatal("expected the recheck error")
 	}
@@ -254,12 +271,48 @@ func TestReconcile_RecheckFailureDeletesNothing(t *testing.T) {
 	}
 }
 
+// TestReconcile_NodeChangedDuringServerDelete: the Node is read again after the
+// server delete. A routine update in that window does not block its delete; a
+// registration does.
+func TestReconcile_NodeChangedDuringServerDelete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		labels   map[string]string
+		wantNode bool
+	}{
+		"status update":  {labels: map[string]string{"touched": "yes"}, wantNode: false},
+		"registered now": {labels: map[string]string{karpv1.NodeRegisteredLabelKey: "true"}, wantNode: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+			c := newController(t, inst, node("n", 1, false))
+			inst.onDelete = func() {
+				n := &corev1.Node{}
+				if err := c.kubeClient.Get(context.Background(), client.ObjectKey{Name: "n"}, n); err != nil {
+					t.Fatal(err)
+				}
+				n.Labels = tc.labels
+				if err := c.kubeClient.Update(context.Background(), n); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := nodeExists(t, c, "n"); got != tc.wantNode {
+				t.Errorf("Node exists = %v, want %v", got, tc.wantNode)
+			}
+		})
+	}
+}
+
 // TestReconcile_NodeChangedAfterRecheckIsKept: the Node delete carries the
-// recheck's UID and resourceVersion, so a Node updated in between is kept.
+// recheck's UID and resourceVersion, so a Node updated between the last read
+// and the delete is kept.
 func TestReconcile_NodeChangedAfterRecheckIsKept(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
-	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
-	reader := interceptor.NewClient(kube, interceptor.Funcs{
+	c := newController(t, inst, node("n", 1, false))
+	kube := c.kubeClient.(client.WithWatch)
+	c.apiReader = interceptor.NewClient(kube, interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if err := cl.Get(ctx, key, obj, opts...); err != nil {
 				return err
@@ -273,8 +326,9 @@ func TestReconcile_NodeChangedAfterRecheckIsKept(t *testing.T) {
 			return nil
 		},
 	})
-	c := NewController(kube, reader, inst, grace, func() time.Time { return now })
-	sweep(t, c)
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if !nodeExists(t, c, "n") {
 		t.Error("deleted a Node that changed after the recheck")
 	}
@@ -285,7 +339,9 @@ func TestReconcile_NodeChangedAfterRecheckIsKept(t *testing.T) {
 func TestReconcile_ServerDeleteFailureKeepsNode(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}, deleteErr: errors.New("rate limited")}
 	c := newController(t, inst, node("n", 1, false))
-	sweep(t, c)
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if !nodeExists(t, c, "n") {
 		t.Error("deleted the Node although the server delete failed")
 	}
@@ -296,22 +352,25 @@ func TestReconcile_ServerDeleteFailureKeepsNode(t *testing.T) {
 // still deleting, does not delete it again, and retries the Node.
 func TestReconcile_NodeDeleteRetriedWhileServerDeletes(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	c := newController(t, inst, node("n", 1, false))
 	failOnce := true
-	kube := interceptor.NewClient(
-		fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build(),
-		interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+	c.kubeClient = interceptor.NewClient(c.kubeClient.(client.WithWatch), interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if failOnce {
 				failOnce = false
 				return errors.New("apiserver unavailable")
 			}
 			return cl.Delete(ctx, obj, opts...)
-		}})
-	c := NewController(kube, kube, inst, grace, func() time.Time { return now })
-	sweep(t, c)
-	if !nodeExists(t, c, "n") {
+		},
+	})
+	for range 2 {
+		if _, err := c.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failOnce {
 		t.Fatal("the first Node delete was meant to fail")
 	}
-	sweep(t, c)
 	if len(inst.deleted) != 1 {
 		t.Errorf("server deletes %v, want one: a deleting server must not be deleted again", inst.deleted)
 	}
