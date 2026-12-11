@@ -44,25 +44,6 @@ func (w *clockWaiter) WaitFor(context.Context, ...*hcloud.Action) error {
 	return w.err
 }
 
-// failWritesOnDoneContext makes NodeClaim writes fail once the caller's context
-// is done, as they would against a real API server.
-func failWritesOnDoneContext() interceptor.Funcs {
-	return interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return c.Patch(ctx, obj, patch, opts...)
-		},
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		},
-	}
-}
-
 // lifecycleHarness runs core's NodeClaim lifecycle controller (launch,
 // registration, initialization, liveness, finalization) against this provider
 // on a fake clock. No Node ever joins, so every NodeClaim ends by timeout.
@@ -72,6 +53,7 @@ type lifecycleHarness struct {
 	kube  client.Client
 	fsc   *fakeServerClient
 	wait  *clockWaiter
+	cp    *cloudprovider.CloudProvider
 	ctrl  *lifecycle.Controller
 }
 
@@ -90,7 +72,21 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 		WithIndex(&corev1.Node{}, "spec.providerID", func(o client.Object) []string {
 			return []string{o.(*corev1.Node).Spec.ProviderID}
 		}).
-		WithInterceptorFuncs(failWritesOnDoneContext()).
+		// Writes fail once the caller's context is done, as against a real API server.
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			},
+		}).
 		Build()
 	fsc := &fakeServerClient{servers: map[int64]*hcloud.Server{}, withAction: true}
 	wait := &clockWaiter{clk: clk}
@@ -98,19 +94,20 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 		instance.NewProviderWithWaiter(fsc, "test-cluster", wait),
 		instancetype.NewProvider(&fakeServerTypeClient{types: []*hcloud.ServerType{cx22Type()}}),
 		imagefamily.NewProvider(&fakeImageClient{images: []*hcloud.Image{{ID: 42, Description: "Ubuntu 24.04", Architecture: hcloud.ArchitectureX86}}}))
-	ctrl := lifecycle.NewController(clk, kube, cp, events.NewRecorder(record.NewFakeRecorder(100)), nodepoolhealth.NewState(), nil)
-	return &lifecycleHarness{clk: clk, start: clk.Now(), kube: kube, fsc: fsc, wait: wait, ctrl: ctrl}
+	h := &lifecycleHarness{clk: clk, start: clk.Now(), kube: kube, fsc: fsc, wait: wait, cp: cp}
+	h.restart()
+	return h
+}
+
+// restart replaces the lifecycle controller, dropping what core keeps in memory
+// (its launch cache), as a controller restart or leader handover does.
+func (h *lifecycleHarness) restart() {
+	h.ctrl = lifecycle.NewController(h.clk, h.kube, h.cp, events.NewRecorder(record.NewFakeRecorder(100)), nodepoolhealth.NewState(), nil)
 }
 
 // reconcile runs one lifecycle reconcile and reports whether the NodeClaim
 // still exists. Launch errors are expected in some cases and are not fatal.
-func (h *lifecycleHarness) reconcile(t *testing.T) bool {
-	t.Helper()
-	return h.reconcileWith(t, context.Background())
-}
-
-// reconcileWith is reconcile with the caller's context.
-func (h *lifecycleHarness) reconcileWith(t *testing.T, ctx context.Context) bool {
+func (h *lifecycleHarness) reconcile(t *testing.T, ctx context.Context) bool {
 	t.Helper()
 	nc := &karpv1.NodeClaim{}
 	if err := h.kube.Get(context.Background(), client.ObjectKey{Name: "claim"}, nc); apierrors.IsNotFound(err) {
@@ -140,7 +137,7 @@ func (h *lifecycleHarness) providerID(t *testing.T) string {
 func (h *lifecycleHarness) runToEnd(t *testing.T) {
 	t.Helper()
 	for i := 0; i < 60; i++ {
-		alive := h.reconcile(t)
+		alive := h.reconcile(t, context.Background())
 		for id := range h.fsc.servers {
 			if got := h.providerID(t); got != instance.FormatProviderID(id) {
 				t.Fatalf("at +%s server %d exists but the NodeClaim records %q: nothing will delete it",
@@ -173,7 +170,7 @@ func TestLifecycle_RetryNearLaunchTimeout(t *testing.T) {
 	h := newLifecycleHarness(t)
 	h.fsc.createErr = hcloud.Error{Code: hcloud.ErrorCodeServiceError, Message: "try again"}
 	for h.clk.Since(h.start) < lifecycle.LaunchTimeout-time.Minute {
-		if !h.reconcile(t) {
+		if !h.reconcile(t, context.Background()) {
 			t.Fatal("the NodeClaim was deleted before the retry")
 		}
 		h.clk.Step(30 * time.Second)
@@ -191,25 +188,9 @@ func TestLifecycle_RetryNearLaunchTimeout(t *testing.T) {
 func TestLifecycle_SlowSuccessfulCreate(t *testing.T) {
 	h := newLifecycleHarness(t)
 	h.wait.took = lifecycle.LaunchTimeout + time.Minute
-	h.reconcile(t)
+	h.reconcile(t, context.Background())
 	if h.providerID(t) == "" {
 		t.Fatal("slow successful create was not recorded")
-	}
-	h.runToEnd(t)
-}
-
-// A server left by an earlier attempt whose status patch was lost is adopted
-// by the next launch, not duplicated.
-func TestLifecycle_AdoptsServerFromEarlierAttempt(t *testing.T) {
-	h := newLifecycleHarness(t)
-	h.fsc.servers[7] = &hcloud.Server{ID: 7, Name: "claim", Labels: map[string]string{
-		apiv1.ServerLabelManagedBy: apiv1.ServerValueManagedBy,
-		apiv1.ServerLabelCluster:   "test-cluster",
-		apiv1.ServerLabelNodeClaim: "claim",
-	}}
-	h.reconcile(t)
-	if got := h.providerID(t); got != instance.FormatProviderID(7) || len(h.fsc.servers) != 1 {
-		t.Fatalf("provider ID %q with %d servers, want server 7 adopted alone", got, len(h.fsc.servers))
 	}
 	h.runToEnd(t)
 }
@@ -219,7 +200,7 @@ func TestLifecycle_AdoptsServerFromEarlierAttempt(t *testing.T) {
 func TestLifecycle_ActionFailsServerKept(t *testing.T) {
 	h := newLifecycleHarness(t)
 	h.wait.took, h.wait.err = time.Minute, hcloud.ActionError{Code: "server_error", Message: "boot failed"}
-	h.reconcile(t)
+	h.reconcile(t, context.Background())
 	if got := h.providerID(t); got != instance.FormatProviderID(100) {
 		t.Fatalf("provider ID %q after a failed action, want server 100 recorded", got)
 	}
@@ -233,7 +214,7 @@ func TestLifecycle_ActionFailsServerRemoved(t *testing.T) {
 	h := newLifecycleHarness(t)
 	h.wait.took, h.wait.err = time.Minute, hcloud.ActionError{Code: "server_error", Message: "boot failed"}
 	h.wait.then = func() { clear(h.fsc.servers) }
-	h.reconcile(t)
+	h.reconcile(t, context.Background())
 	if got := h.providerID(t); got != instance.FormatProviderID(100) {
 		t.Fatalf("provider ID %q after a failed action, want server 100 recorded", got)
 	}
@@ -243,20 +224,26 @@ func TestLifecycle_ActionFailsServerRemoved(t *testing.T) {
 	}
 }
 
-// The caller's context is cancelled during the wait, so the launch's status
-// patch fails too. The next reconcile, on a fresh context, must adopt the
+// The caller's context is cancelled during the wait, as on a rolling update or
+// leader handover, so the launch's status write fails too. After a restart the
+// next reconcile, on a fresh context, must call Create again and adopt the
 // server rather than create a second one.
-func TestLifecycle_CancelledWaitAdoptedOnNextReconcile(t *testing.T) {
+func TestLifecycle_CancelledWaitAdoptedAfterRestart(t *testing.T) {
 	h := newLifecycleHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	h.wait.took, h.wait.err, h.wait.then = time.Minute, context.Canceled, cancel
-	h.reconcileWith(t, ctx)
+	h.reconcile(t, ctx)
 	if got := h.providerID(t); got != "" {
-		t.Fatalf("provider ID %q persisted through a cancelled context; the test needs the patch to fail", got)
+		t.Fatalf("provider ID %q persisted through a cancelled context; the test needs the write to fail", got)
 	}
 	h.wait.took, h.wait.err, h.wait.then = 0, nil, nil
-	h.reconcile(t)
+	h.restart()
+	lookups := h.fsc.listCalls
+	h.reconcile(t, context.Background())
+	if h.fsc.listCalls == lookups {
+		t.Fatal("the reconcile after the restart never reached the provider's Create")
+	}
 	if got := h.providerID(t); got != instance.FormatProviderID(100) || len(h.fsc.servers) != 1 {
 		t.Fatalf("provider ID %q with %d servers, want server 100 adopted alone", got, len(h.fsc.servers))
 	}

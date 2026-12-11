@@ -1018,20 +1018,18 @@ func nodeClaimOpts(name string) CreateOpts {
 	return CreateOpts{Name: name, NodeClaim: name, ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}}
 }
 
-// TestCreate_RetryAfterFailedWaitAdoptsServer is the #61 leak: hcloud accepted
-// the create, the action wait was cancelled, and the result never reached the
-// NodeClaim (the process died, or the status patch failed). The retry must adopt
-// that server, not create a second one and orphan the first.
-func TestCreate_RetryAfterFailedWaitAdoptsServer(t *testing.T) {
+// TestCreate_RetryAfterLostResultAdoptsServer is the #61 leak: hcloud accepted
+// the create, but the result never reached the NodeClaim (the process died, or
+// the status patch failed). The retry must adopt that server, not create a
+// second one and orphan the first.
+func TestCreate_RetryAfterLostResultAdoptsServer(t *testing.T) {
 	sc := newMockServerClient()
 	sc.action = &hcloud.Action{ID: 1}
-	waiter := &mockActionWaiter{err: context.Canceled}
-	p := NewProviderWithWaiter(sc, "test-cluster", waiter)
+	p := NewProviderWithWaiter(sc, "test-cluster", &mockActionWaiter{})
 
 	if _, err := p.Create(context.Background(), nodeClaimOpts("nc-1")); err != nil {
 		t.Fatalf("first attempt: %v", err)
 	}
-	waiter.err = nil
 	server, err := p.Create(context.Background(), nodeClaimOpts("nc-1"))
 	if err != nil {
 		t.Fatalf("retry: %v", err)

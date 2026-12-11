@@ -165,7 +165,7 @@ func waitFailureReason(err error) string {
 
 // findForNodeClaim returns the server this cluster already created for a
 // NodeClaim, or nil. Every server carries the karpenter.sh/nodeclaim label, so a
-// create that is retried after hcloud accepted it -- the action wait failed, the
+// create that is retried after hcloud accepted it -- the status patch failed, the
 // context was cancelled by a rolling update or a leader handover, the process
 // died -- finds the first attempt's server here instead of creating a second one
 // and orphaning the first (#61).

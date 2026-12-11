@@ -197,15 +197,11 @@ func TestBudgets_HungCallsReturnOnTheirBudget(t *testing.T) {
 		waitErr = ctx.Err()
 		return waitErr
 	})).WithBudgets(small)
-	start := time.Now()
-	server, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
-	if err != nil || server == nil {
-		t.Errorf("boot wait: Create = (%v, %v), want the accepted server and no error", server, err)
-	}
-	if !errors.Is(waitErr, context.DeadlineExceeded) {
-		t.Errorf("boot wait: wait ended with %v, want its deadline", waitErr)
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("boot wait: returned after %s, not on its 50ms budget", d)
-	}
+	run("boot wait", func() error {
+		server, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+		if err != nil || server == nil {
+			t.Errorf("boot wait: Create = (%v, %v), want the accepted server and no error", server, err)
+		}
+		return waitErr
+	})
 }
