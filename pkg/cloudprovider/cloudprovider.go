@@ -85,20 +85,34 @@ func (cp *CloudProvider) GetSupportedNodeClasses() []status.Object {
 	return []status.Object{&apiv1.HCloudNodeClass{}}
 }
 
-// RepairPolicies returns the repair policies for unhealthy nodes.
+// RepairPolicies returns the repair policies for unhealthy nodes: a Node not
+// Ready for 5 minutes is replaced, and its pods are not drained, as in core
+// 1.14. Core requires exactly one policy without a ReasonRegex (the fallback),
+// so Ready=Unknown matches any reason explicitly.
 func (cp *CloudProvider) RepairPolicies() []karpcp.RepairPolicy {
+	forceful := time.Duration(0)
 	return []karpcp.RepairPolicy{
 		{
-			ConditionType:      corev1.NodeReady,
-			ConditionStatus:    corev1.ConditionFalse,
-			TolerationDuration: 5 * time.Minute,
+			ConditionType:          corev1.NodeReady,
+			ConditionStatus:        corev1.ConditionFalse,
+			TolerationDuration:     5 * time.Minute,
+			TerminationGracePeriod: &forceful,
+			Action:                 karpcp.ReplaceNode,
 		},
 		{
-			ConditionType:      corev1.NodeReady,
-			ConditionStatus:    corev1.ConditionUnknown,
-			TolerationDuration: 5 * time.Minute,
+			ConditionType:          corev1.NodeReady,
+			ConditionStatus:        corev1.ConditionUnknown,
+			ReasonRegex:            ".*",
+			TolerationDuration:     5 * time.Minute,
+			TerminationGracePeriod: &forceful,
+			Action:                 karpcp.ReplaceNode,
 		},
 	}
+}
+
+// Reboot is not supported: no repair policy asks for it.
+func (cp *CloudProvider) Reboot(context.Context, *karpv1.NodeClaim, string) error {
+	return karpcp.NewNodeRebootNotImplementedError()
 }
 
 // hcloudArchFor maps an instance type's kubernetes.io/arch value onto the hcloud
