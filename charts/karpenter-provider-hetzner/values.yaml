@@ -30,7 +30,8 @@ hcloud:
   apiTimeout: 30s
 
 # orphanGC reclaims Hetzner servers this cluster created for a NodeClaim that no
-# longer exists and that never became a Node -- e.g. a create that hcloud
+# longer exists and that Karpenter never registered as a Node (its unregistered
+# Node, if it joined, is deleted too) -- e.g. a create that hcloud
 # accepted but whose provider ID was never recorded because the controller was
 # restarted mid-boot. Only servers labelled with this cluster's CLUSTER_NAME AND a
 # karpenter.sh/nodeclaim label are ever considered, and only once older than

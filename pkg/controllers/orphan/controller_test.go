@@ -9,11 +9,14 @@ import (
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 
 	apiv1 "github.com/paperclipinc/karpenter-provider-hetzner/pkg/apis/v1"
@@ -25,14 +28,26 @@ var now = time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 const grace = 30 * time.Minute
 
 type fakeInstances struct {
-	servers []*hcloud.Server
-	listErr error
-	deleted []string
+	servers   []*hcloud.Server
+	listErr   error
+	deleteErr error
+	deleted   []string
 }
 
 func (f *fakeInstances) List(context.Context) ([]*hcloud.Server, error) { return f.servers, f.listErr }
+
+// Delete starts a delete the way hcloud does: the server stays listed, now
+// deleting.
 func (f *fakeInstances) Delete(_ context.Context, providerID string) error {
 	f.deleted = append(f.deleted, providerID)
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	for _, s := range f.servers {
+		if instance.FormatProviderID(s.ID) == providerID {
+			s.Status = hcloud.ServerStatusDeleting
+		}
+	}
 	return nil
 }
 
@@ -48,19 +63,51 @@ func newController(t *testing.T, inst *fakeInstances, objs ...client.Object) *Co
 	t.Helper()
 	// Importing karpv1 registers NodeClaim into client-go's scheme.
 	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(objs...).Build()
-	return NewController(kube, inst, grace, func() time.Time { return now })
+	return NewController(kube, kube, inst, grace, func() time.Time { return now })
+}
+
+// node returns a Node for server id; registered adds core's registration label,
+// otherwise it carries core's unregistered taint.
+func node(name string, id int64, registered bool) *corev1.Node {
+	n := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)},
+		Spec:       corev1.NodeSpec{ProviderID: instance.FormatProviderID(id)},
+	}
+	if registered {
+		n.Labels = map[string]string{karpv1.NodeRegisteredLabelKey: "true"}
+	} else {
+		n.Spec.Taints = []corev1.Taint{{Key: karpv1.UnregisteredTaintKey, Effect: corev1.TaintEffectNoExecute}}
+	}
+	return n
+}
+
+// nodeExists reports whether the Node is still stored.
+func nodeExists(t *testing.T, c *Controller, name string) bool {
+	t.Helper()
+	err := c.kubeClient.Get(context.Background(), client.ObjectKey{Name: name}, &corev1.Node{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+func sweep(t *testing.T, c *Controller) {
+	t.Helper()
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestReconcile_ReclaimsOnlyOrphans covers every branch of the ownership test in
 // one sweep: only a server that is old enough, labelled for a NodeClaim, whose
-// NodeClaim is gone and which no Node references, is deleted.
+// NodeClaim is gone and which no registered Node references, is deleted.
 func TestReconcile_ReclaimsOnlyOrphans(t *testing.T) {
 	inst := &fakeInstances{servers: []*hcloud.Server{
 		server(1, "orphan", 2*time.Hour),     // deleted
 		server(2, "young", 5*time.Minute),    // kept: within the grace period
 		server(3, "", 2*time.Hour),           // kept: no nodeclaim label
 		server(4, "live-claim", 2*time.Hour), // kept: NodeClaim exists
-		server(5, "registered", 2*time.Hour), // kept: a Node references it
+		server(5, "registered", 2*time.Hour), // kept: a registered Node references it
 		server(6, "orphan-at-grace", grace),  // deleted: exactly at the grace period
 	}}
 	deleting := server(7, "being-deleted", 2*time.Hour)
@@ -69,7 +116,7 @@ func TestReconcile_ReclaimsOnlyOrphans(t *testing.T) {
 
 	c := newController(t, inst,
 		&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "live-claim"}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n5"}, Spec: corev1.NodeSpec{ProviderID: instance.FormatProviderID(5)}},
+		node("n5", 5, true),
 	)
 	res, err := c.Reconcile(context.Background())
 	if err != nil {
@@ -106,11 +153,169 @@ func TestReconcile_NothingOldEnoughSkipsKubeReads(t *testing.T) {
 	// so this passes only if the sweep never lists them.
 	scheme := runtime.NewScheme()
 	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
-	c := NewController(kube, inst, grace, func() time.Time { return now })
+	c := NewController(kube, kube, inst, grace, func() time.Time { return now })
 	if _, err := c.Reconcile(context.Background()); err != nil {
 		t.Fatalf("sweep with no candidates touched the API server: %v", err)
 	}
 	if len(inst.deleted) != 0 {
 		t.Errorf("deleted %v", inst.deleted)
+	}
+}
+
+// TestReconcile_UnregisteredNodeDoesNotProtectOrphan is #128: a server whose
+// NodeClaim is gone but which joined as a Node Karpenter never registered is
+// reclaimed, and its Node deleted with it.
+func TestReconcile_UnregisteredNodeDoesNotProtectOrphan(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "lost-claim", 2*time.Hour)}}
+	c := newController(t, inst, node("lost-claim", 1, false))
+	sweep(t, c)
+	if len(inst.deleted) != 1 || inst.deleted[0] != instance.FormatProviderID(1) {
+		t.Errorf("deleted %v, want the orphan %s reclaimed", inst.deleted, instance.FormatProviderID(1))
+	}
+	if nodeExists(t, c, "lost-claim") {
+		t.Error("the unregistered Node of the reclaimed server is still there")
+	}
+}
+
+// TestReconcile_RegisteredNodesSurviveNodeClaimLoss is the #53 guard: with every
+// NodeClaim gone, registered Nodes keep their servers, Ready or not.
+func TestReconcile_RegisteredNodesSurviveNodeClaimLoss(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "a", 2*time.Hour), server(2, "b", 2*time.Hour)}}
+	notReady := node("b", 2, true)
+	notReady.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	c := newController(t, inst, node("a", 1, true), notReady)
+	sweep(t, c)
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "a") || !nodeExists(t, c, "b") {
+		t.Errorf("deleted %v; registered Nodes must keep their servers", inst.deleted)
+	}
+}
+
+// TestReconcile_NodeClaimProtectsPendingRegistration: a Node still waiting for
+// core to register it is left alone while its NodeClaim exists.
+func TestReconcile_NodeClaimProtectsPendingRegistration(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "pending", 2*time.Hour)}}
+	c := newController(t, inst, &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending"}}, node("pending", 1, false))
+	sweep(t, c)
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "pending") {
+		t.Errorf("deleted %v; an existing NodeClaim must protect its server and Node", inst.deleted)
+	}
+}
+
+// TestReconcile_DuplicateProviderIDFailsClosed: two Nodes claiming one server
+// are ambiguous, so neither the server nor the Nodes are touched.
+func TestReconcile_DuplicateProviderIDFailsClosed(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "dup", 2*time.Hour)}}
+	c := newController(t, inst, node("dup", 1, false), node("dup-2", 1, false))
+	sweep(t, c)
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "dup") || !nodeExists(t, c, "dup-2") {
+		t.Errorf("deleted %v with two Nodes on one provider ID", inst.deleted)
+	}
+}
+
+// TestReconcile_RechecksBeforeDeleting: the sweep's lists come from the cache,
+// so anything that changed since is caught by the live read before the delete.
+func TestReconcile_RechecksBeforeDeleting(t *testing.T) {
+	replaced := node("n", 1, false)
+	replaced.UID = "uid-new"
+	for name, live := range map[string][]client.Object{
+		"NodeClaim created since":  {&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false)},
+		"Node registered since":    {node("n", 1, true)},
+		"Node replaced since":      {replaced},
+		"Node provider ID changed": {node("n", 2, false)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+			cached := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
+			reader := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(live...).Build()
+			c := NewController(cached, reader, inst, grace, func() time.Time { return now })
+			sweep(t, c)
+			if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
+				t.Errorf("deleted %v after the live read disagreed with the cache", inst.deleted)
+			}
+		})
+	}
+}
+
+// TestReconcile_RecheckFailureDeletesNothing: a failed live read aborts the sweep.
+func TestReconcile_RecheckFailureDeletesNothing(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
+	reader := interceptor.NewClient(kube, interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("apiserver unavailable")
+		},
+	})
+	c := NewController(kube, reader, inst, grace, func() time.Time { return now })
+	if _, err := c.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the recheck error")
+	}
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
+		t.Errorf("deleted %v after a failed recheck", inst.deleted)
+	}
+}
+
+// TestReconcile_NodeChangedAfterRecheckIsKept: the Node delete carries the
+// recheck's UID and resourceVersion, so a Node updated in between is kept.
+func TestReconcile_NodeChangedAfterRecheckIsKept(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	kube := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build()
+	reader := interceptor.NewClient(kube, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if n, ok := obj.(*corev1.Node); ok {
+				// Another writer updates the Node right after this read.
+				changed := n.DeepCopy()
+				changed.Labels = map[string]string{"touched": "yes"}
+				return cl.Update(ctx, changed)
+			}
+			return nil
+		},
+	})
+	c := NewController(kube, reader, inst, grace, func() time.Time { return now })
+	sweep(t, c)
+	if !nodeExists(t, c, "n") {
+		t.Error("deleted a Node that changed after the recheck")
+	}
+}
+
+// TestReconcile_ServerDeleteFailureKeepsNode: the Node goes only after hcloud
+// accepted the server delete.
+func TestReconcile_ServerDeleteFailureKeepsNode(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}, deleteErr: errors.New("rate limited")}
+	c := newController(t, inst, node("n", 1, false))
+	sweep(t, c)
+	if !nodeExists(t, c, "n") {
+		t.Error("deleted the Node although the server delete failed")
+	}
+}
+
+// TestReconcile_NodeDeleteRetriedWhileServerDeletes: hcloud deletes servers
+// asynchronously. If the Node delete fails, the next sweep finds the server
+// still deleting, does not delete it again, and retries the Node.
+func TestReconcile_NodeDeleteRetriedWhileServerDeletes(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	failOnce := true
+	kube := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(node("n", 1, false)).Build(),
+		interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if failOnce {
+				failOnce = false
+				return errors.New("apiserver unavailable")
+			}
+			return cl.Delete(ctx, obj, opts...)
+		}})
+	c := NewController(kube, kube, inst, grace, func() time.Time { return now })
+	sweep(t, c)
+	if !nodeExists(t, c, "n") {
+		t.Fatal("the first Node delete was meant to fail")
+	}
+	sweep(t, c)
+	if len(inst.deleted) != 1 {
+		t.Errorf("server deletes %v, want one: a deleting server must not be deleted again", inst.deleted)
+	}
+	if nodeExists(t, c, "n") {
+		t.Error("the Node delete was not retried")
 	}
 }
