@@ -128,6 +128,15 @@ var (
 		Help:      "Total number of orphaned Hetzner servers (NodeClaim gone, never registered) deleted.",
 	})
 
+	// serverCreateWaitFailuresTotal counts creates whose action wait ended without
+	// the actions completing. The create still returns the accepted server
+	// (#133), so these are not in serverCreateErrorsTotal.
+	serverCreateWaitFailuresTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "karpenter_hetzner",
+		Name:      "server_create_wait_failures_total",
+		Help:      "Total number of Hetzner server creates whose create actions did not complete, by reason (timeout, canceled, failed, error).",
+	}, []string{"reason"})
+
 	// imageCacheTotal counts image-resolution cache lookups by result (hit|miss).
 	imageCacheTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "karpenter_hetzner",
@@ -161,7 +170,14 @@ func init() {
 		rateLimitReset,
 		imageCacheTotal,
 		orphanedServersReclaimedTotal,
+		serverCreateWaitFailuresTotal,
 	)
+}
+
+// RecordServerCreateWaitFailure records a create whose action wait ended
+// without the actions completing.
+func RecordServerCreateWaitFailure(reason string) {
+	serverCreateWaitFailuresTotal.WithLabelValues(reason).Inc()
 }
 
 // RecordOrphanReclaimed records one orphaned server deleted.

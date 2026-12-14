@@ -248,6 +248,8 @@ How a failed server create is handled depends on what the hcloud error means:
 
 Failed creates and deletes are counted by hcloud error code in `karpenter_hetzner_server_create_errors_total{code}` and `karpenter_hetzner_server_delete_errors_total{code}`. If a delete fails with `protected`, delete protection was turned on outside Karpenter. The NodeClaim stays terminating until someone removes it.
 
+Once hcloud accepts a create, `Create` returns the server even if waiting for its actions times out, is cancelled or reports a failed action, and the NodeClaim records it. A failed boot therefore does not show up as a launch error. The NodeClaim is `Launched`, and if no Node joins, Karpenter core deletes it at its 15-minute registration timeout; the finalizer then deletes the server, or finds it already gone. These waits are counted in `karpenter_hetzner_server_create_wait_failures_total{reason}`: `timeout`, `canceled`, `failed` (an action reported an error) or `error` (polling the actions failed).
+
 ## Cost notes
 
 - Pricing uses the **net** hourly figure, so relative comparisons match your Hetzner invoice (before VAT).

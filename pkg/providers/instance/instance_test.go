@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
 	apiv1 "github.com/paperclipinc/karpenter-provider-hetzner/pkg/apis/v1"
@@ -419,14 +420,54 @@ func TestCreate_MapsCapacityError(t *testing.T) {
 	}
 }
 
-func TestCreate_WaiterErrorIsWrapped(t *testing.T) {
-	client := newMockServerClient()
-	client.action = &hcloud.Action{ID: 1}
-	waiter := &mockActionWaiter{err: fmt.Errorf("action failed")}
-	p := NewProviderWithWaiter(client, "test-cluster", waiter)
-	_, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
-	if err == nil || !strings.Contains(err.Error(), "waiting for server") {
-		t.Errorf("expected wrapped wait error, got %v", err)
+// waitFailures reads karpenter_hetzner_server_create_wait_failures_total for one
+// reason. Tests compare deltas, since the registry is process-global.
+func waitFailures(t *testing.T, reason string) float64 {
+	t.Helper()
+	families, err := crmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering metrics: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != "karpenter_hetzner_server_create_wait_failures_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "reason" && l.GetValue() == reason {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// A failed wait still returns the server hcloud accepted, so core records its
+// provider ID and can delete it. An error here would leave it untracked once core
+// deletes the NodeClaim for LaunchTimeout (#133). The wait is counted by why it
+// ended, since it no longer counts as a create error.
+func TestCreate_FailedWaitReturnsAcceptedServer(t *testing.T) {
+	for reason, waitErr := range map[string]error{
+		"timeout":  context.DeadlineExceeded,
+		"canceled": context.Canceled,
+		"failed":   hcloud.ActionError{Code: "server_error", Message: "create failed"},
+		"error":    hcloud.Error{Code: hcloud.ErrorCodeRateLimitExceeded, Message: "polling actions"},
+	} {
+		client := newMockServerClient()
+		client.action = &hcloud.Action{ID: 1}
+		p := NewProviderWithWaiter(client, "test-cluster", &mockActionWaiter{err: waitErr})
+		before := waitFailures(t, reason)
+		server, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
+		if err != nil || server == nil || server.ID != 100 {
+			t.Fatalf("%s: Create = (%v, %v), want the accepted server 100 and no error", reason, server, err)
+		}
+		if len(client.deleted) != 0 {
+			t.Errorf("%s: deleted %v, want the accepted server left for core to manage", reason, client.deleted)
+		}
+		if got := waitFailures(t, reason); got != before+1 {
+			t.Errorf("wait failures{reason=%s}: before=%v after=%v, want +1", reason, before, got)
+		}
 	}
 }
 
@@ -977,20 +1018,18 @@ func nodeClaimOpts(name string) CreateOpts {
 	return CreateOpts{Name: name, NodeClaim: name, ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}}
 }
 
-// TestCreate_RetryAfterFailedWaitAdoptsServer is the #61 leak: hcloud accepted
-// the create, the action wait then failed (or the context was cancelled), so no
-// provider ID was recorded. The retry must adopt that server, not create a
+// TestCreate_RetryAfterLostResultAdoptsServer is the #61 leak: hcloud accepted
+// the create, but the result never reached the NodeClaim (the process died, or
+// the status patch failed). The retry must adopt that server, not create a
 // second one and orphan the first.
-func TestCreate_RetryAfterFailedWaitAdoptsServer(t *testing.T) {
+func TestCreate_RetryAfterLostResultAdoptsServer(t *testing.T) {
 	sc := newMockServerClient()
 	sc.action = &hcloud.Action{ID: 1}
-	waiter := &mockActionWaiter{err: context.Canceled}
-	p := NewProviderWithWaiter(sc, "test-cluster", waiter)
+	p := NewProviderWithWaiter(sc, "test-cluster", &mockActionWaiter{})
 
-	if _, err := p.Create(context.Background(), nodeClaimOpts("nc-1")); err == nil {
-		t.Fatal("expected the failed wait to fail the first attempt")
+	if _, err := p.Create(context.Background(), nodeClaimOpts("nc-1")); err != nil {
+		t.Fatalf("first attempt: %v", err)
 	}
-	waiter.err = nil
 	server, err := p.Create(context.Background(), nodeClaimOpts("nc-1"))
 	if err != nil {
 		t.Fatalf("retry: %v", err)
