@@ -128,13 +128,15 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	cached := byProviderID(nodes.Items)
 
 	// A NodeClaim or a cached registered Node protects a server without any
-	// live read.
+	// live read. A server hcloud is already deleting needs one only to retry
+	// the delete of its Node, so without a cached Node it is skipped too.
 	var unprotected []*hcloud.Server
 	for _, s := range candidates {
 		if claimed[s.Labels[apiv1.ServerLabelNodeClaim]] {
 			continue
 		}
-		if m := cached[instance.FormatProviderID(s.ID)]; len(m) == 1 && isRegistered(m[0]) {
+		m := cached[instance.FormatProviderID(s.ID)]
+		if (len(m) == 1 && isRegistered(m[0])) || (s.Status == hcloud.ServerStatusDeleting && len(m) == 0) {
 			continue
 		}
 		unprotected = append(unprotected, s)

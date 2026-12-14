@@ -116,7 +116,7 @@ func TestReconcile_ReclaimsOnlyOrphans(t *testing.T) {
 	}}
 	deleting := server(7, "being-deleted", 2*time.Hour)
 	deleting.Status = hcloud.ServerStatusDeleting
-	inst.servers = append(inst.servers, deleting) // kept: already going away
+	inst.servers = append(inst.servers, deleting) // kept: already going away, and no Node to delete
 
 	c := newController(t, inst,
 		&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "live-claim"}},
@@ -493,5 +493,29 @@ func TestReconcile_UnseenLiveNodeWaitsForCache(t *testing.T) {
 				t.Errorf("deleted %v on a live Node the cache has not seen", inst.deleted)
 			}
 		})
+	}
+}
+
+// TestReconcile_DeletingServerWithoutNodeNeedsNoLiveRead: a server hcloud is
+// already deleting with no Node has nothing left to do, so it costs no live
+// read and a failing API server does not stop the sweep reclaiming others.
+func TestReconcile_DeletingServerWithoutNodeNeedsNoLiveRead(t *testing.T) {
+	deleting := server(1, "gone", 2*time.Hour)
+	deleting.Status = hcloud.ServerStatusDeleting
+	inst := &fakeInstances{servers: []*hcloud.Server{deleting}}
+	c := newController(t, inst)
+	c.apiReader = interceptor.NewClient(fakeKube(), interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("unexpected live read")
+		},
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("unexpected live list")
+		},
+	})
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(inst.deleted) != 0 {
+		t.Errorf("deleted %v; a deleting server must not be deleted again", inst.deleted)
 	}
 }
