@@ -14,6 +14,7 @@ package orphan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/awslabs/operatorpkg/reconciler"
@@ -216,7 +217,8 @@ func byProviderID(nodes []corev1.Node) map[string][]*corev1.Node {
 // unregisteredNode decides from the live Nodes with a server's provider ID
 // whether the server may be reclaimed, and returns the Node to delete with it
 // (nil if there is none). It fails closed on several live Nodes, a registered
-// Node, or a live Node that is not the one the cache holds.
+// Node, or a live Node the cache has not seen: a replacement, or a Node that
+// joined since the cache synced, which the next sweep judges again.
 func unregisteredNode(cached, live []*corev1.Node) (*corev1.Node, bool) {
 	if len(live) > 1 {
 		return nil, false
@@ -225,7 +227,8 @@ func unregisteredNode(cached, live []*corev1.Node) (*corev1.Node, bool) {
 		return nil, true
 	}
 	n := live[0]
-	if isRegistered(n) || (len(cached) == 1 && cached[0].UID != n.UID) {
+	seen := slices.ContainsFunc(cached, func(c *corev1.Node) bool { return c.UID == n.UID })
+	if isRegistered(n) || !seen {
 		return nil, false
 	}
 	return n, true

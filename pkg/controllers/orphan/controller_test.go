@@ -473,3 +473,25 @@ func TestReconcile_NodeRecreatedDuringServerDeleteIsKept(t *testing.T) {
 		t.Error("deleted a Node recreated during the server delete")
 	}
 }
+
+// TestReconcile_UnseenLiveNodeWaitsForCache: an unregistered live Node the
+// cache has not seen keeps its server until a later sweep sees it in the cache
+// too, however many Nodes the cache holds for that provider ID.
+func TestReconcile_UnseenLiveNodeWaitsForCache(t *testing.T) {
+	for name, cached := range map[string][]client.Object{
+		"cache has no Node":    nil,
+		"cache has two others": {node("a", 1, false), node("b", 1, false)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+			c := newController(t, inst, cached...)
+			c.apiReader = fakeKube(node("joined", 1, false))
+			if _, err := c.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(inst.deleted) != 0 {
+				t.Errorf("deleted %v on a live Node the cache has not seen", inst.deleted)
+			}
+		})
+	}
+}
