@@ -48,8 +48,8 @@ type Instances interface {
 // Controller deletes orphaned servers.
 type Controller struct {
 	kubeClient client.Client
-	// apiReader reads past the cache, to recheck a server right before it is
-	// deleted.
+	// apiReader reads past the cache: the live Node list a server is judged on,
+	// and the NodeClaim and Node right before their deletes.
 	apiReader   client.Reader
 	instances   Instances
 	gracePeriod time.Duration
@@ -84,7 +84,7 @@ func (c *Controller) Name() string { return "instance.orphan" }
 //
 // Several Nodes with one provider ID protect the server. The cache only
 // decides the fast path: a cached registered Node skips the server without a
-// live read. Anything else is decided on one uncached Node list per sweep, so a
+// live read. The rest are decided on one uncached Node list per sweep, so a
 // Node the cache has not seen yet, or one replaced under another name, still
 // protects its server. The NodeClaim is read again past the cache right before
 // the server delete, and the Node right before its own delete.
@@ -125,67 +125,81 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return reconciler.Result{}, fmt.Errorf("listing nodes: %w", err)
 	}
 	cached := byProviderID(nodes.Items)
-	var live map[string][]*corev1.Node
 
+	// A NodeClaim or a cached registered Node protects a server without any
+	// live read.
+	var unprotected []*hcloud.Server
 	for _, s := range candidates {
-		nodeClaim := s.Labels[apiv1.ServerLabelNodeClaim]
+		if claimed[s.Labels[apiv1.ServerLabelNodeClaim]] {
+			continue
+		}
+		if m := cached[instance.FormatProviderID(s.ID)]; len(m) == 1 && isRegistered(m[0]) {
+			continue
+		}
+		unprotected = append(unprotected, s)
+	}
+	if len(unprotected) == 0 {
+		return reconciler.Result{RequeueAfter: interval}, nil
+	}
+
+	liveNodes := &corev1.NodeList{}
+	if err := c.apiReader.List(ctx, liveNodes); err != nil {
+		return reconciler.Result{}, fmt.Errorf("listing nodes past the cache: %w", err)
+	}
+	live := byProviderID(liveNodes.Items)
+	for _, s := range unprotected {
 		providerID := instance.FormatProviderID(s.ID)
-		if claimed[nodeClaim] {
-			continue
-		}
-		if m := cached[providerID]; len(m) == 1 && isRegistered(m[0]) {
-			continue
-		}
-		if live == nil {
-			liveNodes := &corev1.NodeList{}
-			if err := c.apiReader.List(ctx, liveNodes); err != nil {
-				return reconciler.Result{}, fmt.Errorf("listing nodes past the cache: %w", err)
-			}
-			live = byProviderID(liveNodes.Items)
-		}
 		node, ok := unregisteredNode(cached[providerID], live[providerID])
 		if !ok {
 			log.Info("not reclaiming server: a registered, duplicate or replaced Node has its provider ID", "serverID", s.ID, "providerID", providerID)
 			continue
 		}
-		if s.Status != hcloud.ServerStatusDeleting {
-			if _, ok, err := c.recheck(ctx, nodeClaim, nil); err != nil {
-				return reconciler.Result{}, err
-			} else if !ok {
-				continue
-			}
-			log.Info("reclaiming orphaned server: its nodeclaim no longer exists and karpenter never registered it",
-				"serverID", s.ID, "name", s.Name, "nodeClaim", nodeClaim, "age", now.Sub(s.Created).Round(time.Second).String())
-			if err := c.instances.Delete(ctx, providerID); err != nil && !karpcp.IsNodeClaimNotFoundError(err) {
-				log.Error(err, "reclaiming orphaned server", "serverID", s.ID)
-				continue
-			}
-			metrics.RecordOrphanReclaimed()
-		}
-		if node == nil {
-			continue
-		}
-		// Read the Node again for the delete's precondition: the server delete
-		// may have taken a while. A server already deleting gets here on later
-		// sweeps, so a failed Node delete is retried while hcloud still lists it.
-		live, ok, err := c.recheck(ctx, nodeClaim, node)
-		if err != nil {
+		if err := c.reclaim(ctx, s, node, now.Sub(s.Created)); err != nil {
 			return reconciler.Result{}, err
 		}
-		if !ok || live == nil {
-			continue
-		}
-		err = c.kubeClient.Delete(ctx, live, client.Preconditions{UID: &live.UID, ResourceVersion: &live.ResourceVersion})
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			log.Error(err, "deleting the unregistered node of a reclaimed server", "node", live.Name, "serverID", s.ID)
-			continue
-		}
-		log.Info("deleted the unregistered node of a reclaimed server", "node", live.Name, "serverID", s.ID)
 	}
 	return reconciler.Result{RequeueAfter: interval}, nil
+}
+
+// reclaim deletes an orphaned server, unless hcloud is already deleting it,
+// and then its unregistered Node, if it has one. A server already deleting gets
+// here on later sweeps, so a failed Node delete is retried while hcloud still
+// lists it. Only read failures are returned; a failed delete is logged and
+// retried on the next sweep.
+func (c *Controller) reclaim(ctx context.Context, s *hcloud.Server, node *corev1.Node, age time.Duration) error {
+	log := logf.FromContext(ctx).WithName(c.Name())
+	nodeClaim := s.Labels[apiv1.ServerLabelNodeClaim]
+	if gone, err := c.nodeClaimGone(ctx, nodeClaim); err != nil || !gone {
+		return err
+	}
+	if s.Status != hcloud.ServerStatusDeleting {
+		log.Info("reclaiming orphaned server: its nodeclaim no longer exists and karpenter never registered it",
+			"serverID", s.ID, "name", s.Name, "nodeClaim", nodeClaim, "age", age.Round(time.Second).String())
+		if err := c.instances.Delete(ctx, instance.FormatProviderID(s.ID)); err != nil && !karpcp.IsNodeClaimNotFoundError(err) {
+			log.Error(err, "reclaiming orphaned server", "serverID", s.ID)
+			return nil
+		}
+		metrics.RecordOrphanReclaimed()
+	}
+	if node == nil {
+		return nil
+	}
+	// Read the Node again for the delete's precondition: the server delete may
+	// have taken a while.
+	current, err := c.currentNode(ctx, node)
+	if err != nil || current == nil {
+		return err
+	}
+	err = c.kubeClient.Delete(ctx, current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		log.Error(err, "deleting the unregistered node of a reclaimed server", "node", current.Name, "serverID", s.ID)
+		return nil
+	}
+	log.Info("deleted the unregistered node of a reclaimed server", "node", current.Name, "serverID", s.ID)
+	return nil
 }
 
 // byProviderID indexes Nodes by provider ID.
@@ -223,31 +237,32 @@ func isRegistered(n *corev1.Node) bool {
 	return ok
 }
 
-// recheck reads the NodeClaim and, if node is set, the Node again past the
-// cache. It reports false if the NodeClaim exists, or the Node is registered or
-// was replaced since it was listed. It returns the Node as read now, or nil if
-// it is gone or not asked for.
-func (c *Controller) recheck(ctx context.Context, nodeClaim string, node *corev1.Node) (*corev1.Node, bool, error) {
-	err := c.apiReader.Get(ctx, client.ObjectKey{Name: nodeClaim}, &karpv1.NodeClaim{})
+// nodeClaimGone reads the NodeClaim past the cache and reports whether it is
+// gone.
+func (c *Controller) nodeClaimGone(ctx context.Context, name string) (bool, error) {
+	err := c.apiReader.Get(ctx, client.ObjectKey{Name: name}, &karpv1.NodeClaim{})
 	if err == nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return nil, false, fmt.Errorf("rechecking nodeclaim %q: %w", nodeClaim, err)
+		return false, fmt.Errorf("rechecking nodeclaim %q: %w", name, err)
 	}
-	if node == nil {
-		return nil, true, nil
-	}
-	live := &corev1.Node{}
-	if err := c.apiReader.Get(ctx, client.ObjectKey{Name: node.Name}, live); apierrors.IsNotFound(err) {
-		return nil, true, nil
+	return true, nil
+}
+
+// currentNode reads the Node past the cache. It returns nil if the Node is
+// gone, was replaced since it was listed, or is registered now.
+func (c *Controller) currentNode(ctx context.Context, n *corev1.Node) (*corev1.Node, error) {
+	current := &corev1.Node{}
+	if err := c.apiReader.Get(ctx, client.ObjectKey{Name: n.Name}, current); apierrors.IsNotFound(err) {
+		return nil, nil
 	} else if err != nil {
-		return nil, false, fmt.Errorf("rechecking node %q: %w", node.Name, err)
+		return nil, fmt.Errorf("rechecking node %q: %w", n.Name, err)
 	}
-	if live.UID != node.UID || isRegistered(live) {
-		return nil, false, nil
+	if current.UID != n.UID || isRegistered(current) {
+		return nil, nil
 	}
-	return live, true, nil
+	return current, nil
 }
 
 // Register wires the controller into the manager as a singleton loop.

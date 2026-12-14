@@ -239,9 +239,10 @@ func TestReconcile_RechecksBeforeDeleting(t *testing.T) {
 	replaced := node("n", 1, false)
 	replaced.UID = "uid-new"
 	for name, live := range map[string][]client.Object{
-		"NodeClaim created since": {&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false)},
-		"Node registered since":   {node("n", 1, true)},
-		"Node replaced since":     {replaced},
+		"NodeClaim created since":          {&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false)},
+		"Node registered since":            {node("n", 1, true)},
+		"Node replaced since":              {replaced},
+		"Node replaced under another name": {node("m", 1, false)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
@@ -445,5 +446,30 @@ func TestReconcile_LiveNodeListFailureDeletesNothing(t *testing.T) {
 	}
 	if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
 		t.Errorf("deleted %v after a failed live Node list", inst.deleted)
+	}
+}
+
+// TestReconcile_NodeRecreatedDuringServerDeleteIsKept: a Node deleted and
+// recreated under the same name while the server delete ran is a different
+// Node, so it is kept.
+func TestReconcile_NodeRecreatedDuringServerDeleteIsKept(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	c := newController(t, inst, node("n", 1, false))
+	inst.onDelete = func() {
+		ctx := context.Background()
+		if err := c.kubeClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n"}}); err != nil {
+			t.Fatal(err)
+		}
+		recreated := node("n", 1, false)
+		recreated.UID = "uid-recreated"
+		if err := c.kubeClient.Create(ctx, recreated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !nodeExists(t, c, "n") {
+		t.Error("deleted a Node recreated during the server delete")
 	}
 }
