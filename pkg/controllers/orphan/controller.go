@@ -83,12 +83,13 @@ func (c *Controller) Name() string { return "instance.orphan" }
 //     no NodeClaim to register it, and is deleted once hcloud accepts the
 //     server delete.
 //
-// Several Nodes with one provider ID protect the server. The cache only
-// decides the fast path: a cached registered Node skips the server without a
-// live read. The rest are decided on one uncached Node list per sweep, so a
-// Node the cache has not seen yet, or one replaced under another name, still
-// protects its server. The NodeClaim is read again past the cache right before
-// the server delete, and the Node right before its own delete.
+// Several Nodes with one provider ID protect the server. The cache can only
+// protect a server, never permit a reclaim: a cached registered Node skips it
+// without a live read, and the rest are decided on one uncached Node list per
+// sweep, where a Node the cache has not seen yet (a replacement under another
+// name, or one that just joined) keeps the server until a later sweep. The
+// NodeClaim is read again past the cache before the server or Node is deleted,
+// and the Node again right before its own delete.
 //
 // Any read failure aborts the sweep without deleting anything further.
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
@@ -127,16 +128,18 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	}
 	cached := byProviderID(nodes.Items)
 
-	// A NodeClaim or a cached registered Node protects a server without any
-	// live read. A server hcloud is already deleting needs one only to retry
-	// the delete of its Node, so without a cached Node it is skipped too.
 	var unprotected []*hcloud.Server
 	for _, s := range candidates {
 		if claimed[s.Labels[apiv1.ServerLabelNodeClaim]] {
 			continue
 		}
 		m := cached[instance.FormatProviderID(s.ID)]
-		if (len(m) == 1 && isRegistered(m[0])) || (s.Status == hcloud.ServerStatusDeleting && len(m) == 0) {
+		// Protected by a cached registered Node, without a live read.
+		if len(m) == 1 && isRegistered(m[0]) {
+			continue
+		}
+		// Already deleting with no Node: nothing left to do.
+		if s.Status == hcloud.ServerStatusDeleting && len(m) == 0 {
 			continue
 		}
 		unprotected = append(unprotected, s)
@@ -190,8 +193,12 @@ func (c *Controller) reclaim(ctx context.Context, s *hcloud.Server, node *corev1
 	// Read the Node again for the delete's precondition: the server delete may
 	// have taken a while.
 	current, err := c.currentNode(ctx, node)
-	if err != nil || current == nil {
+	if err != nil {
 		return err
+	}
+	if current == nil {
+		log.Info("kept node: gone, replaced or registered since the sweep listed it", "node", node.Name, "serverID", s.ID)
+		return nil
 	}
 	err = c.kubeClient.Delete(ctx, current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion})
 	if apierrors.IsNotFound(err) {

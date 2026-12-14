@@ -498,7 +498,7 @@ func TestReconcile_UnseenLiveNodeWaitsForCache(t *testing.T) {
 
 // TestReconcile_DeletingServerWithoutNodeNeedsNoLiveRead: a server hcloud is
 // already deleting with no Node has nothing left to do, so it costs no live
-// read and a failing API server does not stop the sweep reclaiming others.
+// read and is not deleted again.
 func TestReconcile_DeletingServerWithoutNodeNeedsNoLiveRead(t *testing.T) {
 	deleting := server(1, "gone", 2*time.Hour)
 	deleting.Status = hcloud.ServerStatusDeleting
@@ -517,5 +517,21 @@ func TestReconcile_DeletingServerWithoutNodeNeedsNoLiveRead(t *testing.T) {
 	}
 	if len(inst.deleted) != 0 {
 		t.Errorf("deleted %v; a deleting server must not be deleted again", inst.deleted)
+	}
+}
+
+// TestReconcile_NodeClaimCreatedWhileServerDeletesKeepsNode: the retried Node
+// delete of a server already deleting rechecks the NodeClaim too.
+func TestReconcile_NodeClaimCreatedWhileServerDeletesKeepsNode(t *testing.T) {
+	deleting := server(1, "c", 2*time.Hour)
+	deleting.Status = hcloud.ServerStatusDeleting
+	inst := &fakeInstances{servers: []*hcloud.Server{deleting}}
+	c := newController(t, inst, node("n", 1, false))
+	c.apiReader = fakeKube(&karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, node("n", 1, false))
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
+		t.Errorf("deleted %v or the Node although the NodeClaim exists again", inst.deleted)
 	}
 }
