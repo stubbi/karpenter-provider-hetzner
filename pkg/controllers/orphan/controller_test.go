@@ -195,6 +195,9 @@ func TestReconcile_RegisteredNodesSurviveNodeClaimLoss(t *testing.T) {
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 			return errors.New("unexpected live read")
 		},
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("unexpected live list")
+		},
 	})
 	if _, err := c.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -376,5 +379,71 @@ func TestReconcile_NodeDeleteRetriedWhileServerDeletes(t *testing.T) {
 	}
 	if nodeExists(t, c, "n") {
 		t.Error("the Node delete was not retried")
+	}
+}
+
+// TestReconcile_StaleCacheMissesLiveRegisteredNode: the cache can lag the API
+// server. A server is kept whenever a live registered Node has its provider ID,
+// whatever the cache holds and whatever the Node is called.
+func TestReconcile_StaleCacheMissesLiveRegisteredNode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cached []client.Object
+		live   []client.Object
+	}{
+		"cached Node gone, replaced under another name": {
+			cached: []client.Object{node("a", 1, false)},
+			live:   []client.Object{node("b", 1, true)},
+		},
+		"registered duplicate the cache has not seen": {
+			cached: []client.Object{node("a", 1, false)},
+			live:   []client.Object{node("a", 1, false), node("b", 1, true)},
+		},
+		"registered Node the cache has not seen": {
+			live: []client.Object{node("b", 1, true)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+			c := newController(t, inst, tc.cached...)
+			c.apiReader = fakeKube(tc.live...)
+			if _, err := c.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(inst.deleted) != 0 {
+				t.Errorf("deleted %v although a live registered Node has its provider ID", inst.deleted)
+			}
+		})
+	}
+}
+
+// TestReconcile_LiveDuplicateFailsClosed: two live Nodes on one provider ID are
+// ambiguous even if the cache saw only one, so nothing is deleted.
+func TestReconcile_LiveDuplicateFailsClosed(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	c := newController(t, inst, node("a", 1, false))
+	c.apiReader = fakeKube(node("a", 1, false), node("b", 1, false))
+	if _, err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "a") {
+		t.Errorf("deleted %v with two live Nodes on one provider ID", inst.deleted)
+	}
+}
+
+// TestReconcile_LiveNodeListFailureDeletesNothing: a failed live Node list aborts
+// the sweep.
+func TestReconcile_LiveNodeListFailureDeletesNothing(t *testing.T) {
+	inst := &fakeInstances{servers: []*hcloud.Server{server(1, "c", 2*time.Hour)}}
+	c := newController(t, inst, node("n", 1, false))
+	c.apiReader = interceptor.NewClient(fakeKube(node("n", 1, false)), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("apiserver unavailable")
+		},
+	})
+	if _, err := c.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the live list error")
+	}
+	if len(inst.deleted) != 0 || !nodeExists(t, c, "n") {
+		t.Errorf("deleted %v after a failed live Node list", inst.deleted)
 	}
 }

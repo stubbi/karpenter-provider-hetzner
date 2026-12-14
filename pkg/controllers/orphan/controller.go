@@ -82,8 +82,12 @@ func (c *Controller) Name() string { return "instance.orphan" }
 //     no NodeClaim to register it, and is deleted once hcloud accepts the
 //     server delete.
 //
-// Several Nodes with one provider ID protect the server. Every delete is
-// preceded by a recheck past the cache.
+// Several Nodes with one provider ID protect the server. The cache only
+// decides the fast path: a cached registered Node skips the server without a
+// live read. Anything else is decided on one uncached Node list per sweep, so a
+// Node the cache has not seen yet, or one replaced under another name, still
+// protects its server. The NodeClaim is read again past the cache right before
+// the server delete, and the Node right before its own delete.
 //
 // Any read failure aborts the sweep without deleting anything further.
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
@@ -120,12 +124,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	if err := c.kubeClient.List(ctx, nodes); err != nil {
 		return reconciler.Result{}, fmt.Errorf("listing nodes: %w", err)
 	}
-	nodesByID := make(map[string][]*corev1.Node, len(nodes.Items))
-	for i := range nodes.Items {
-		if id := nodes.Items[i].Spec.ProviderID; id != "" {
-			nodesByID[id] = append(nodesByID[id], &nodes.Items[i])
-		}
-	}
+	cached := byProviderID(nodes.Items)
+	var live map[string][]*corev1.Node
 
 	for _, s := range candidates {
 		nodeClaim := s.Labels[apiv1.ServerLabelNodeClaim]
@@ -133,20 +133,23 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		if claimed[nodeClaim] {
 			continue
 		}
-		matches := nodesByID[providerID]
-		if len(matches) > 1 {
-			log.Info("not reclaiming server: several Nodes have its provider ID", "serverID", s.ID, "providerID", providerID)
+		if m := cached[providerID]; len(m) == 1 && isRegistered(m[0]) {
 			continue
 		}
-		var node *corev1.Node
-		if len(matches) == 1 {
-			if isRegistered(matches[0]) {
-				continue
+		if live == nil {
+			liveNodes := &corev1.NodeList{}
+			if err := c.apiReader.List(ctx, liveNodes); err != nil {
+				return reconciler.Result{}, fmt.Errorf("listing nodes past the cache: %w", err)
 			}
-			node = matches[0]
+			live = byProviderID(liveNodes.Items)
+		}
+		node, ok := unregisteredNode(cached[providerID], live[providerID])
+		if !ok {
+			log.Info("not reclaiming server: a registered, duplicate or replaced Node has its provider ID", "serverID", s.ID, "providerID", providerID)
+			continue
 		}
 		if s.Status != hcloud.ServerStatusDeleting {
-			if _, ok, err := c.recheck(ctx, nodeClaim, node); err != nil {
+			if _, ok, err := c.recheck(ctx, nodeClaim, nil); err != nil {
 				return reconciler.Result{}, err
 			} else if !ok {
 				continue
@@ -185,15 +188,45 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	return reconciler.Result{RequeueAfter: interval}, nil
 }
 
+// byProviderID indexes Nodes by provider ID.
+func byProviderID(nodes []corev1.Node) map[string][]*corev1.Node {
+	m := make(map[string][]*corev1.Node, len(nodes))
+	for i := range nodes {
+		if id := nodes[i].Spec.ProviderID; id != "" {
+			m[id] = append(m[id], &nodes[i])
+		}
+	}
+	return m
+}
+
+// unregisteredNode decides from the live Nodes with a server's provider ID
+// whether the server may be reclaimed, and returns the Node to delete with it
+// (nil if there is none). It fails closed on several live Nodes, a registered
+// Node, or a live Node that is not the one the cache holds.
+func unregisteredNode(cached, live []*corev1.Node) (*corev1.Node, bool) {
+	if len(live) > 1 {
+		return nil, false
+	}
+	if len(live) == 0 {
+		return nil, true
+	}
+	n := live[0]
+	if isRegistered(n) || (len(cached) == 1 && cached[0].UID != n.UID) {
+		return nil, false
+	}
+	return n, true
+}
+
 // isRegistered reports whether core registered the Node for a NodeClaim.
 func isRegistered(n *corev1.Node) bool {
 	_, ok := n.Labels[karpv1.NodeRegisteredLabelKey]
 	return ok
 }
 
-// recheck reads the NodeClaim and Node again past the cache. It reports false
-// if the NodeClaim exists, or the Node is registered or was replaced since the
-// sweep's list. It returns the Node as read now, or nil if it is gone.
+// recheck reads the NodeClaim and, if node is set, the Node again past the
+// cache. It reports false if the NodeClaim exists, or the Node is registered or
+// was replaced since it was listed. It returns the Node as read now, or nil if
+// it is gone or not asked for.
 func (c *Controller) recheck(ctx context.Context, nodeClaim string, node *corev1.Node) (*corev1.Node, bool, error) {
 	err := c.apiReader.Get(ctx, client.ObjectKey{Name: nodeClaim}, &karpv1.NodeClaim{})
 	if err == nil {
