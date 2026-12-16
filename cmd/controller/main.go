@@ -9,6 +9,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/overlay"
 	"sigs.k8s.io/karpenter/pkg/controllers"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator"
 
@@ -69,8 +70,16 @@ func main() {
 	// Wrap with the overlay decorator (required by NewControllers).
 	cloudProvider := overlay.Decorate(baseCloudProvider, op.GetClient(), op.InstanceTypeStore)
 
+	// With the NodeRepair gate on, core rejects an invalid repair policy set;
+	// exit rather than start without repair.
+	repairPolicyMatcher, err := health.NewRepairPolicyMatcher(ctx, cloudProvider)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "invalid repair policies")
+		return
+	}
+
 	// Create cluster state.
-	clusterState := state.NewCluster(op.Clock, op.GetClient(), cloudProvider)
+	clusterState := state.NewCluster(op.Clock, op.GetClient(), cloudProvider, state.WithRepairPolicyMatcher(repairPolicyMatcher))
 
 	// Our NodeClass status controller (network + image validation, Ready).
 	nodeClassController := nodeclass.NewController(op.GetClient(), &hcloudClient.Network, &hcloudClient.Location, &hcloudClient.Firewall, &hcloudClient.SSHKey, imageProvider).
@@ -84,9 +93,10 @@ func main() {
 	}
 	if cfg.OrphanGCEnabled {
 		// Reclaims servers created for a NodeClaim that no longer exists and that
-		// never became a Node (#61). Core has no owner for that direction.
+		// Karpenter never registered as a Node (#61, #128). Core has no owner for
+		// that direction.
 		providerControllers = append(providerControllers,
-			orphan.NewController(op.GetClient(), instanceProvider, cfg.OrphanGCGracePeriod, op.Clock.Now))
+			orphan.NewController(op.GetClient(), op.GetAPIReader(), instanceProvider, cfg.OrphanGCGracePeriod, op.Clock.Now))
 	}
 
 	// Wire and start all controllers.
@@ -101,6 +111,7 @@ func main() {
 			baseCloudProvider,
 			clusterState,
 			op.InstanceTypeStore,
+			op.PredictionStore,
 		),
 		providerControllers...,
 	)...).Start(ctx)

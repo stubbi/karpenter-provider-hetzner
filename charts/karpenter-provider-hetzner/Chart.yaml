@@ -2,11 +2,9 @@ apiVersion: v2
 name: karpenter-provider-hetzner
 description: Karpenter cloud provider for Hetzner Cloud
 type: application
-version: 3.1.0
-appVersion: "3.1.0"
-# home points at Paperclip.inc (the project's canonical page) so listing
-# "Homepage" links drive backlinks to the domain; GitHub stays as source.
-home: https://paperclip.inc/karpenter-hetzner
+version: 3.2.0
+appVersion: "3.2.0"
+home: https://github.com/stubbi/karpenter-provider-hetzner
 sources:
   - https://github.com/stubbi/karpenter-provider-hetzner
 keywords:
@@ -15,13 +13,13 @@ keywords:
   - autoscaling
   - node-provisioning
 maintainers:
-  - name: Paperclip.inc
-    url: https://paperclip.inc
+  - name: stubbi
+    url: https://github.com/stubbi
 annotations:
   artifacthub.io/license: Apache-2.0
   artifacthub.io/links: |
     - name: Homepage
-      url: https://paperclip.inc/karpenter-hetzner
+      url: https://github.com/stubbi/karpenter-provider-hetzner
     - name: source
       url: https://github.com/stubbi/karpenter-provider-hetzner
     - name: Talos bootstrap guide
@@ -29,21 +27,17 @@ annotations:
     - name: k3s bootstrap guide
       url: https://github.com/stubbi/karpenter-provider-hetzner/blob/main/docs/k3s-bootstrap.md
   artifacthub.io/category: integration-delivery
-  artifacthub.io/containsSecurityUpdates: "false"
+  artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
-    - kind: changed
-      description: "BREAKING: the chart and the image are published under ghcr.io/stubbi. image.repository defaults to ghcr.io/stubbi/karpenter-provider-hetzner, and helm upgrade must name oci://ghcr.io/stubbi/charts/karpenter-provider-hetzner"
-    - kind: changed
-      description: "BREAKING: resource names and label selectors are scoped to the Helm release. Upgrading from 2.x requires deleting the existing Deployment (its .spec.selector is immutable) -- see the chart README's Upgrading section"
     - kind: fixed
-      description: "Two releases in one namespace no longer collide: names are release-scoped and every selector carries app.kubernetes.io/instance, so each Deployment, Service, PDB and ServiceMonitor sees only its own release's pods"
+      description: "New node pools launch nodes again with the default placementGroupStrategy spread. 3.1.0 could not create placement groups because their label used a prefix Hetzner reserves"
     - kind: fixed
-      description: "Cluster-scoped ClusterRole/ClusterRoleBinding names include the release namespace, so two releases in different namespaces no longer collide on them"
+      description: "A silently dropped connection to the hcloud API no longer stops provisioning for about 15 minutes"
+    - kind: fixed
+      description: "Drift checks share one server list instead of making one hcloud API request per check"
+    - kind: fixed
+      description: "Servers whose create wait timed out, or whose Node never registered, are no longer leaked"
     - kind: changed
-      description: "serviceAccount.name defaults to the release-scoped name instead of \"karpenter\", which is also what the upstream karpenter chart creates"
-    - kind: added
-      description: "nameOverride and fullnameOverride"
-    - kind: fixed
-      description: "The ClusterRole grants everything karpenter core requires, including pods delete, so drains past terminationGracePeriod and NodeRepair can finish"
-    - kind: added
-      description: "hcloud.apiTimeout bounds each hcloud API request (default 30s)"
+      description: "Karpenter core v1.15.2. The NodePool and NodeClaim CRDs changed: apply them before helm upgrade"
+    - kind: security
+      description: "The image is built with Go 1.27.5 and golang.org/x/net v0.64.0, which fix GO-2026-6859 and GO-2026-7051"

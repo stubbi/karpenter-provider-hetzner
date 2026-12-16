@@ -221,7 +221,7 @@ comments explaining every field.
 A server can outlive its NodeClaim without ever being recorded on it: hcloud accepts the create, then the controller restarts (rolling update, leader handover, OOM) while the server boots, so no provider ID is written and core never deletes it. Two mechanisms close this:
 
 - **Adoption.** Every server carries a `karpenter.sh/nodeclaim` label. Before creating, the provider looks for this cluster's server with that label and adopts it, and it does the same when hcloud rejects a create as a duplicate name. A retried create therefore never makes a second server.
-- **Orphan reclaim.** Every 5 minutes the controller lists this cluster's managed servers and deletes a server only if it carries a `karpenter.sh/nodeclaim` label, is older than `ORPHAN_GC_GRACE_PERIOD`, its NodeClaim no longer exists, and no Node references its provider ID. Servers without the label are never touched. Reclaims are counted in `karpenter_hetzner_orphaned_servers_reclaimed_total`.
+- **Orphan reclaim.** Every 5 minutes the controller lists this cluster's managed servers and deletes a server only if it carries a `karpenter.sh/nodeclaim` label, is older than `ORPHAN_GC_GRACE_PERIOD`, its NodeClaim no longer exists, and no Node with its provider ID carries `karpenter.sh/registered`. A Node with that label, Ready or not, keeps its server, so losing every NodeClaim (a CRD reinstall, an etcd restore) never terminates the fleet. A Node without it, still tainted `karpenter.sh/unregistered` with no NodeClaim to register it, is deleted once hcloud accepts the server delete. Servers without the label are never touched. Reclaims are counted in `karpenter_hetzner_orphaned_servers_reclaimed_total`.
 
 Both rely on `CLUSTER_NAME`: two clusters must never share one in a Hetzner project.
 
@@ -250,6 +250,16 @@ How a failed server create is handled depends on what the hcloud error means:
 | anything else (rate limits, 5xx, `placement_error`, `uniqueness_error`) | Retried. |
 
 Failed creates and deletes are counted by hcloud error code in `karpenter_hetzner_server_create_errors_total{code}` and `karpenter_hetzner_server_delete_errors_total{code}`. If a delete fails with `protected`, delete protection was turned on outside Karpenter. The NodeClaim stays terminating until someone removes it.
+
+Once hcloud accepts a create, `Create` returns the server even if waiting for its actions times out, is cancelled or reports a failed action, and the NodeClaim records it. A failed boot therefore does not show up as a launch error. The NodeClaim is `Launched`, and if no Node joins, Karpenter core deletes it at its 15-minute registration timeout; the finalizer then deletes the server, or finds it already gone. These waits are counted in `karpenter_hetzner_server_create_wait_failures_total{reason}`: `timeout`, `canceled`, `failed` (an action reported an error) or `error` (polling the actions failed).
+
+### Node repair without capacity
+
+With the `NodeRepair` feature gate on, Karpenter core repairs a node that stays `NotReady` or `Unknown` for 5 minutes. Repair respects the NodePool's `Unhealthy` disruption budget and skips nodes annotated `karpenter.sh/do-not-repair`. If the node's pods fit on other nodes, core deletes it without a replacement. If they need a new node and the `TerminateFirstRepair` feature gate is off (the default), core launches the replacement first and deletes the unhealthy node only after the replacement initializes. If Hetzner has no capacity for that replacement (`resource_unavailable`), the unhealthy node stays and core keeps retrying. The provider quarantines each failed shape in its location for 5 minutes (see the table above), so core moves on to other server types or locations the NodePool allows. A NodePool that allows only the shapes that ran out keeps the unhealthy node until Hetzner has capacity again. That can take minutes or days, and the provider sets no limit on it.
+
+Meanwhile core logs `failed launching nodeclaim` at ERROR for each failed launch. The line reports missing capacity, not a provider fault, but a log-based error alert still fires on it. `karpenter_hetzner_server_create_errors_total{code="resource_unavailable"}` counts the same failures as a metric.
+
+With `--legacy-node-repair`, core deletes the unhealthy node first. During a stockout the cluster then runs one node short until capacity returns.
 
 ## Cost notes
 

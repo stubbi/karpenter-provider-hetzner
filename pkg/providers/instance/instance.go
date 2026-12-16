@@ -55,6 +55,10 @@ type Provider struct {
 	nowFn   func() time.Time
 
 	budgets deadline.Budgets
+
+	// snapshot serves GetForDrift (snapshot.go); created on first use.
+	snapshotOnce sync.Once
+	snapshot     *serverSnapshot
 }
 
 // NewProvider returns a Provider that does NOT wait for hcloud actions to
@@ -142,9 +146,26 @@ func errorCode(err error) string {
 	return "other"
 }
 
+// waitFailureReason labels why a create action wait ended early: "failed" only
+// when an action itself reported an error, "error" when polling the actions
+// failed (rate limit, 5xx), which says nothing about the server.
+func waitFailureReason(err error) string {
+	var actionErr hcloud.ActionError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &actionErr):
+		return "failed"
+	default:
+		return "error"
+	}
+}
+
 // findForNodeClaim returns the server this cluster already created for a
 // NodeClaim, or nil. Every server carries the karpenter.sh/nodeclaim label, so a
-// create that is retried after hcloud accepted it -- the action wait failed, the
+// create that is retried after hcloud accepted it -- the status patch failed, the
 // context was cancelled by a rolling update or a leader handover, the process
 // died -- finds the first attempt's server here instead of creating a second one
 // and orphaning the first (#61).
@@ -315,7 +336,16 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 			waitCtx, cancelWait := context.WithTimeout(ctx, p.budgets.BootWait)
 			defer cancelWait()
 			if err := p.waiter.WaitFor(waitCtx, actions...); err != nil {
-				return nil, fmt.Errorf("waiting for server %q create actions: %w", opts.Name, err)
+				// hcloud accepted the server, so return it whatever the wait says. An
+				// error here would leave it with no provider ID on the NodeClaim, and
+				// core deletes a NodeClaim that has not launched within LaunchTimeout
+				// without ever calling Delete (#133). Once recorded, a server that
+				// never boots is removed through the registration timeout and the
+				// NodeClaim finalizer. A retry would adopt this same server anyway.
+				log.Error(err, "create actions did not complete; returning the accepted server",
+					"name", opts.Name, "serverID", result.Server.ID)
+				metrics.RecordServerCreateWaitFailure(waitFailureReason(err))
+				return result.Server, nil
 			}
 		}
 	}
@@ -422,6 +452,22 @@ func (p *Provider) Get(ctx context.Context, providerID string) (*hcloud.Server, 
 		return nil, fmt.Errorf("getting server %d: %w", id, err)
 	}
 	return server, nil
+}
+
+// GetForDrift is Get for drift checks: it reads the server from a shared snapshot of
+// this cluster's servers, refreshed at most every DefaultSnapshotTTL, instead of making
+// one request per call (snapshot.go). Create, Delete and liveness keep using Get.
+func (p *Provider) GetForDrift(ctx context.Context, providerID string) (*hcloud.Server, error) {
+	id, err := ParseProviderID(providerID)
+	if err != nil {
+		return nil, fmt.Errorf("parsing provider ID %q: %w", providerID, err)
+	}
+	p.snapshotOnce.Do(func() {
+		p.snapshot = newServerSnapshot(p.List, func(ctx context.Context, id int64) (*hcloud.Server, error) {
+			return p.Get(ctx, FormatProviderID(id))
+		}, DefaultSnapshotTTL, p.now)
+	})
+	return p.snapshot.Get(ctx, id)
 }
 
 // List returns all servers managed by this Karpenter instance.

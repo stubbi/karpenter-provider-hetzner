@@ -47,7 +47,7 @@ type Config struct {
 	APITimeout time.Duration
 
 	// OrphanGCEnabled turns on reclaiming servers created for a NodeClaim that no
-	// longer exists and that never became a Node.
+	// longer exists and that Karpenter never registered as a Node.
 	OrphanGCEnabled bool
 
 	// OrphanGCGracePeriod is the minimum server age before it can be reclaimed.
