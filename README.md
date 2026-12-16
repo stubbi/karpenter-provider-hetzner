@@ -250,6 +250,14 @@ Failed creates and deletes are counted by hcloud error code in `karpenter_hetzne
 
 Once hcloud accepts a create, `Create` returns the server even if waiting for its actions times out, is cancelled or reports a failed action, and the NodeClaim records it. A failed boot therefore does not show up as a launch error. The NodeClaim is `Launched`, and if no Node joins, Karpenter core deletes it at its 15-minute registration timeout; the finalizer then deletes the server, or finds it already gone. These waits are counted in `karpenter_hetzner_server_create_wait_failures_total{reason}`: `timeout`, `canceled`, `failed` (an action reported an error) or `error` (polling the actions failed).
 
+### Node repair without capacity
+
+With the `NodeRepair` feature gate on, Karpenter core replaces a node that stays `NotReady` or `Unknown` for 5 minutes. It launches the replacement first and deletes the unhealthy node only after the replacement initializes. If Hetzner has no capacity for the replacement (`resource_unavailable`), the unhealthy node stays and core keeps retrying. The provider quarantines each failed shape in its location for 5 minutes (see the table above), so core moves on to other server types or locations the NodePool allows. A NodePool that allows only the shapes that ran out keeps the unhealthy node until Hetzner has capacity again. That can take minutes or days, and the provider sets no limit on it.
+
+Meanwhile core logs `failed launching nodeclaim` at ERROR for each failed launch. The line reports missing capacity, not a provider fault, but a log-based error alert still fires on it. `karpenter_hetzner_server_create_errors_total{code="resource_unavailable"}` counts the same failures as a metric.
+
+With `--legacy-node-repair`, core deletes the unhealthy node first. During a stockout the cluster then runs one node short until capacity returns.
+
 ## Cost notes
 
 - Pricing uses the **net** hourly figure, so relative comparisons match your Hetzner invoice (before VAT).
