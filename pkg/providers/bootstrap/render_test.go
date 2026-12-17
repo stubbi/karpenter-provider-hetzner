@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,6 +25,62 @@ func k3s() apiv1.BootstrapConfiguration {
 }
 
 func maxPods(n int32) *int32 { return &n }
+
+func TestRender_K3sStartsBeforeUserCommands(t *testing.T) {
+	for _, skipStart := range []string{"false", "true"} {
+		t.Run("installer-skip-start="+skipStart, func(t *testing.T) {
+			dir := t.TempDir()
+			// Replace only host operations. The rendered commands still run through
+			// a real shell, including the installer pipeline and user extension.
+			// The deferred-start case models the transactional-update installer path.
+			scripts := map[string]string{
+				"curl": `#!/bin/sh
+cat <<'INSTALLER'
+set -eu
+test "$1" = agent
+test "$INSTALL_K3S_VERSION" = v1.31.5+k3s1
+touch "$BOOTSTRAP_TEST_STATE/installed"
+if [ "$BOOTSTRAP_TEST_SKIP_START" != true ]; then
+    touch "$BOOTSTRAP_TEST_STATE/active"
+fi
+INSTALLER
+`,
+				"systemctl": `#!/bin/sh
+set -eu
+test "$*" = 'enable --now k3s-agent.service'
+test -f "$BOOTSTRAP_TEST_STATE/installed"
+touch "$BOOTSTRAP_TEST_STATE/active"
+`,
+			}
+			for name, script := range scripts {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := Render(Input{Bootstrap: k3s(), Token: "t", UserData: `#cloud-config
+runcmd:
+- 'test -f "$BOOTSTRAP_TEST_STATE/active" && touch "$BOOTSTRAP_TEST_STATE/user-ran"'
+`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc, _ := parse(t, out)
+			var commands []string
+			for _, command := range doc["runcmd"].([]any) {
+				commands = append(commands, command.(string))
+			}
+			cmd := exec.Command("sh", "-eu", "-c", strings.Join(commands, "\n"))
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"BOOTSTRAP_TEST_STATE="+dir, "BOOTSTRAP_TEST_SKIP_START="+skipStart)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("bootstrap did not start the agent before user commands: %v\n%s", err, output)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "user-ran")); err != nil {
+				t.Fatalf("user command did not run after the agent became active: %v", err)
+			}
+		})
+	}
+}
 
 // parse decodes rendered cloud-config, and the agent config file inside it.
 func parse(t *testing.T, out string) (map[string]any, map[string]any) {
@@ -121,7 +178,7 @@ func TestRender_RegistrationContract(t *testing.T) {
 		t.Errorf("agent config file %v", file)
 	}
 	runcmd := doc["runcmd"].([]any)
-	if len(runcmd) != 1 || !strings.Contains(runcmd[0].(string), "INSTALL_K3S_VERSION=v1.31.5+k3s1") ||
+	if len(runcmd) != 2 || !strings.Contains(runcmd[0].(string), "INSTALL_K3S_VERSION=v1.31.5+k3s1") ||
 		strings.Contains(runcmd[0].(string), "tok") {
 		t.Errorf("install command %v must pin the version and keep the token off the command line", runcmd)
 	}
@@ -162,7 +219,7 @@ func TestRender_MergeUserData(t *testing.T) {
 	}
 	doc, _ := parse(t, out)
 	runcmd := doc["runcmd"].([]any)
-	if len(runcmd) != 2 || !strings.Contains(runcmd[0].(string), "get.k3s.io") || runcmd[1] != "echo user" {
+	if len(runcmd) != 3 || !strings.Contains(runcmd[0].(string), "get.k3s.io") || runcmd[2] != "echo user" {
 		t.Errorf("runcmd %v: provider install must come first, user command after", runcmd)
 	}
 	files := doc["write_files"].([]any)

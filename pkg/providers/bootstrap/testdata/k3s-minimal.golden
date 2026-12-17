@@ -1,6 +1,7 @@
 #cloud-config
 runcmd:
 - curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=v1.31.5+k3s1 sh -s - agent
+- systemctl enable --now k3s-agent.service
 write_files:
 - content: |
     kubelet-arg:

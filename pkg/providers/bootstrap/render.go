@@ -226,7 +226,12 @@ func installCommands(b apiv1.BootstrapConfiguration) []any {
 		if b.Version != "" {
 			env = "INSTALL_K3S_VERSION=" + b.Version + " "
 		}
-		return []any{"curl -sfL https://get.k3s.io | " + env + "sh -s - agent"}
+		return []any{
+			"curl -sfL https://get.k3s.io | " + env + "sh -s - agent",
+			// The installer enables but skips starting the agent on transactional
+			// systems such as MicroOS, even when the snapshot has the SELinux policy.
+			"systemctl enable --now k3s-agent.service",
+		}
 	}
 }
 

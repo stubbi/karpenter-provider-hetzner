@@ -47,9 +47,15 @@ A complete example with a NodePool is in
   - `kubelet-arg`: `cloud-provider=external`, plus `eviction-hard`,
     `kube-reserved`, `system-reserved` and `max-pods` from `spec.kubelet`.
 - The install command (`get.k3s.io … agent`, or `get.rke2.io` with
-  `INSTALL_RKE2_TYPE=agent` followed by enabling `rke2-agent`), pinned to
+  `INSTALL_RKE2_TYPE=agent`), followed by `systemctl enable --now` for the
+  corresponding agent service. The install is pinned to
   `version` when it is set. The token is read from the config file and never
   appears on the command line.
+
+The explicit start also covers MicroOS snapshots where the k3s installer enables
+the service but skips starting it on its transactional-update path. The snapshot
+must already have the required SELinux policy active; this does not replace a
+reboot needed to activate a newly installed policy.
 
 Node labels (`karpenter.sh/nodepool`, instance type, zone, capacity type) are
 **not** rendered: Karpenter core copies the NodeClaim's labels onto the Node at
@@ -77,12 +83,12 @@ per top-level key:
 | Key | Policy |
 |---|---|
 | Only you set it (`packages`, `bootcmd`, `timezone`, …) | Passed through untouched |
-| `runcmd` | Combined: the provider's install command first, then yours |
+| `runcmd` | Combined: the provider's install and service start first, then yours |
 | `write_files` | Combined, the provider's file first. A file at the provider's config path is an **error** |
 | A provider key set to a non-list value | **Error**: no silent override in either direction |
 
-Your `runcmd` runs after the agent install. Put node preparation that must happen
-before the install in `bootcmd`.
+Your `runcmd` runs after the agent install and service start. Put node preparation
+that must happen before the install in `bootcmd`.
 
 `extraConfig` is merged into the agent config file the same way. Any key passes
 through, except:
