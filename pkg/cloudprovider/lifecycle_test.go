@@ -209,18 +209,22 @@ func TestLifecycle_ActionFailsServerKept(t *testing.T) {
 	h.runToEnd(t)
 }
 
-// The create action fails and hcloud removes the server. The NodeClaim points
-// at a missing server until the registration timeout, then its finalizer
-// treats the delete as done.
+// The create action fails and hcloud removes the server, as a placement failure
+// under a stockout does. The launch fails as insufficient capacity, so core
+// deletes the NodeClaim and retries elsewhere at once instead of waiting out
+// the registration timeout on a server that no longer exists.
 func TestLifecycle_ActionFailsServerRemoved(t *testing.T) {
 	h := newLifecycleHarness(t)
-	h.wait.took, h.wait.err = time.Minute, hcloud.ActionError{Code: "server_error", Message: "boot failed"}
+	h.wait.took, h.wait.err = time.Minute, hcloud.ActionError{Code: "resource_unavailable", Message: "resource is currently unavailable"}
 	h.wait.then = func() { clear(h.fsc.servers) }
 	h.reconcile(t, context.Background())
-	if got := h.providerID(t); got != instance.FormatProviderID(100) {
-		t.Fatalf("provider ID %q after a failed action, want server 100 recorded", got)
+	if got := h.providerID(t); got != "" {
+		t.Fatalf("provider ID %q recorded for a server hcloud removed", got)
 	}
 	h.runToEnd(t)
+	if h.elapsed() > 5*time.Minute {
+		t.Fatalf("the NodeClaim took %s to go, want well under the registration timeout", h.elapsed())
+	}
 	if h.fsc.nextID != 101 {
 		t.Fatalf("created %d servers, want 1", h.fsc.nextID-100)
 	}

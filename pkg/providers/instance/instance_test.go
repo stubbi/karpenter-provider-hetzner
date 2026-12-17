@@ -19,10 +19,15 @@ import (
 type mockActionWaiter struct {
 	waited int
 	err    error
+	// then, when set, runs before WaitFor returns, e.g. to remove the server.
+	then func()
 }
 
 func (m *mockActionWaiter) WaitFor(_ context.Context, actions ...*hcloud.Action) error {
 	m.waited += len(actions)
+	if m.then != nil {
+		m.then()
+	}
 	return m.err
 }
 
@@ -471,6 +476,39 @@ func TestCreate_FailedWaitReturnsAcceptedServer(t *testing.T) {
 	}
 }
 
+// A failed create action after which hcloud has removed the server (a placement
+// failure under a stockout) is a capacity error for the offering, not a server
+// to record: recording it leaves the NodeClaim on a missing server until the
+// registration timeout, instead of retrying elsewhere at once.
+func TestCreate_FailedActionServerGoneIsCapacityError(t *testing.T) {
+	for _, code := range []string{"resource_unavailable", "not_found"} {
+		client := newMockServerClient()
+		client.action = &hcloud.Action{ID: 1}
+		waiter := &mockActionWaiter{
+			err:  hcloud.ActionError{Code: code, Message: "create failed"},
+			then: func() { clear(client.servers) },
+		}
+		p := NewProviderWithWaiter(client, "test-cluster", waiter)
+		before := waitFailures(t, "failed")
+		server, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
+		if server != nil {
+			t.Fatalf("%s: Create returned server %d, want none: hcloud removed it", code, server.ID)
+		}
+		if !karpcp.IsInsufficientCapacityError(err) {
+			t.Fatalf("%s: Create error = %v, want an insufficient capacity error", code, err)
+		}
+		if msg := err.Error(); strings.Contains(msg, "creating server") || !strings.Contains(msg, "hcloud removed the server") {
+			t.Errorf("%s: error %q, want it to say hcloud removed the server, without the caller's \"creating server\" prefix", code, msg)
+		}
+		if st, loc, ok := QuarantineTarget(err); !ok || st != "cx22" || loc != "nbg1" {
+			t.Errorf("%s: QuarantineTarget = (%q, %q, %v), want (cx22, nbg1, true)", code, st, loc, ok)
+		}
+		if got := waitFailures(t, "failed"); got != before+1 {
+			t.Errorf("%s: wait failures{reason=failed}: before=%v after=%v, want +1", code, before, got)
+		}
+	}
+}
+
 func TestCreate_WaitsForNextActions(t *testing.T) {
 	client := newMockServerClient()
 	client.action = nil
@@ -849,6 +887,40 @@ func TestCreate_SpreadStrategy_RollsOverToIndexedGroups(t *testing.T) {
 			g.Labels[apiv1.ServerLabelCluster] != "c" {
 			t.Errorf("group %s is not labelled for its pool: %v", g.Name, g.Labels)
 		}
+	}
+}
+
+// A create that fails because hcloud removed the server gives its placement
+// group slot back, as a create hcloud rejects outright does, so the cache does
+// not take the group for full and the next create needs no re-read.
+func TestCreate_FailedActionServerGoneReleasesPlacementGroupSlot(t *testing.T) {
+	sc := newMockServerClient()
+	sc.action = &hcloud.Action{ID: 1}
+	pgc := newMockPlacementGroupClient()
+	sc.pgs = pgc
+	pgc.groups = []*hcloud.PlacementGroup{
+		{ID: 1, Name: "karpenter-c-pool", Type: hcloud.PlacementGroupTypeSpread, Servers: []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}},
+	}
+	waiter := &mockActionWaiter{err: hcloud.ActionError{Code: "resource_unavailable", Message: "create failed"}}
+	waiter.then = func() {
+		clear(sc.servers)
+		pgc.groups[0].Servers = pgc.groups[0].Servers[:9]
+	}
+	p := NewProviderWithPlacementGroups(sc, pgc, "c", waiter)
+
+	if _, err := p.Create(context.Background(), spreadOpts("n-0", "pool")); !karpcp.IsInsufficientCapacityError(err) {
+		t.Fatalf("first Create error = %v, want insufficient capacity", err)
+	}
+	waiter.err, waiter.then = nil, nil
+	lists := pgc.listCalls
+	if _, err := p.Create(context.Background(), spreadOpts("n-1", "pool")); err != nil {
+		t.Fatal(err)
+	}
+	if got := sc.lastOpts.PlacementGroup.ID; got != 1 || pgc.createCalls != 0 {
+		t.Errorf("second server went into group %d with %d new groups, want group 1 and none", got, pgc.createCalls)
+	}
+	if pgc.listCalls != lists {
+		t.Errorf("second create re-listed placement groups %d times, want 0: the failed create's slot was not released", pgc.listCalls-lists)
 	}
 }
 

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A server whose create action failed and which hcloud then removed (a placement failure in a location that is out of stock, reported as `resource_unavailable` or `not_found` on the action) was still returned by `Create` since 3.2.0. Its NodeClaim recorded a server that no longer existed and held the pending pods for core's 15-minute registration timeout instead of retrying elsewhere. After a failed action, `Create` now reads the server back; if hcloud has removed it, the launch fails as insufficient capacity for that server type and location, so core quarantines the offering and launches elsewhere at once, and the server's placement-group slot is released as for a create hcloud rejects outright. A server that still exists after a failed action, and every timed-out, cancelled or unpolled wait, is still returned as in #133. These launches now also count in `karpenter_hetzner_server_create_errors_total` (code `other`), next to `karpenter_hetzner_server_create_wait_failures_total{reason="failed"}` (#142).
+
 ## [3.2.0] - 2026-12-16
 
 ### Fixed
