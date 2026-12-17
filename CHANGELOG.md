@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `HCloudNodeClass.spec.bootstrap` (opt-in): the provider renders the k3s or RKE2 agent join itself (agent config with server, token from a Secret in the provider's namespace, the `karpenter.sh/unregistered` taint and kubelet flags from `spec.kubelet`, plus the install command). Any `userData` is merged into it as a `#cloud-config` extension under documented rules, rendering is deterministic, and a new `BootstrapReady` condition reports a missing token or an extension that cannot be merged. With `bootstrap` set, `spec.kubelet` is prescriptive: the node reserves exactly what allocatable models. The chart now sets `POD_NAMESPACE`. NodeClasses without `bootstrap` are unchanged (#51).
 
+### Fixed
+- A server whose create action failed and which hcloud then removed (a placement failure in a location that is out of stock, reported as `resource_unavailable` or `not_found` on the action) was still returned by `Create` since 3.2.0. Its NodeClaim recorded a server that no longer existed and held the pending pods for core's 15-minute registration timeout instead of retrying elsewhere. After a failed action, `Create` now reads the server back; if hcloud has removed it, the launch fails as insufficient capacity for that server type and location, so core quarantines the offering and launches elsewhere at once, and the server's placement-group slot is released as for a create hcloud rejects outright. A server that still exists after a failed action, and every timed-out, cancelled or unpolled wait, is still returned as in #133. These launches now also count in `karpenter_hetzner_server_create_errors_total` (code `other`), next to `karpenter_hetzner_server_create_wait_failures_total{reason="failed"}` (#142).
+
 ## [3.2.0] - 2026-12-16
 
 ### Fixed
