@@ -121,6 +121,16 @@ type OfferingUnavailableError struct {
 // Unwrap exposes both the core capacity error and the hcloud cause.
 func (e *OfferingUnavailableError) Unwrap() error { return e.InsufficientCapacityError }
 
+// offeringUnavailable reports that serverType cannot be created in location
+// right now, so core routes around it and the provider quarantines it.
+func offeringUnavailable(err error, serverType, location string) *OfferingUnavailableError {
+	return &OfferingUnavailableError{
+		InsufficientCapacityError: karpcp.NewInsufficientCapacityError(err),
+		ServerType:                serverType,
+		Location:                  location,
+	}
+}
+
 // QuarantineTarget returns the offering a create error says is unavailable, if
 // any. It is the only source of offerings to mark unavailable after a failed
 // create: a generic IsInsufficientCapacityError check would also match causes
@@ -149,11 +159,7 @@ func MapCreateError(err error, serverType, location string) error {
 	c := ClassifyCreateError(err)
 	switch c.Class {
 	case ClassCapacity:
-		return &OfferingUnavailableError{
-			InsufficientCapacityError: karpcp.NewInsufficientCapacityError(err),
-			ServerType:                serverType,
-			Location:                  location,
-		}
+		return offeringUnavailable(err, serverType, location)
 	case ClassQuota, ClassTerminal:
 		return karpcp.NewCreateError(fmt.Errorf("creating server: %w", err), c.Reason, c.Message)
 	default:

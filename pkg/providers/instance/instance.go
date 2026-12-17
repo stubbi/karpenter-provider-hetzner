@@ -270,9 +270,9 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 	usePG := p.pgClient != nil && (len(opts.PlacementGroupIDs) > 0 || opts.PlacementGroupStrategy != "none")
 	excluded := map[int64]bool{}
 	var result hcloud.ServerCreateResult
+	var pgID int64
+	var pgKey string
 	for attempt := 0; ; attempt++ {
-		var pgID int64
-		var pgKey string
 		if usePG {
 			var err error
 			pgID, pgKey, err = p.acquirePlacementGroup(submitCtx, opts, excluded)
@@ -324,30 +324,12 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 	}
 	cancelSubmit()
 
-	// Wait for the create action and any follow-up actions so we only return a
-	// server that is actually being provisioned.
-	if p.waiter != nil {
-		actions := make([]*hcloud.Action, 0, 1+len(result.NextActions))
-		if result.Action != nil {
-			actions = append(actions, result.Action)
+	server, err := p.awaitCreate(ctx, opts, result)
+	if err != nil {
+		if usePG {
+			p.releasePlacementGroup(pgKey, pgID)
 		}
-		actions = append(actions, result.NextActions...)
-		if len(actions) > 0 {
-			waitCtx, cancelWait := context.WithTimeout(ctx, p.budgets.BootWait)
-			defer cancelWait()
-			if err := p.waiter.WaitFor(waitCtx, actions...); err != nil {
-				// hcloud accepted the server, so return it whatever the wait says. An
-				// error here would leave it with no provider ID on the NodeClaim, and
-				// core deletes a NodeClaim that has not launched within LaunchTimeout
-				// without ever calling Delete (#133). Once recorded, a server that
-				// never boots is removed through the registration timeout and the
-				// NodeClaim finalizer. A retry would adopt this same server anyway.
-				log.Error(err, "create actions did not complete; returning the accepted server",
-					"name", opts.Name, "serverID", result.Server.ID)
-				metrics.RecordServerCreateWaitFailure(waitFailureReason(err))
-				return result.Server, nil
-			}
-		}
+		return nil, err
 	}
 	pgAttached := createOpts.PlacementGroup != nil
 	imageID := int64(0)
@@ -361,6 +343,47 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 		"imageID", imageID,
 		"placementGroupAttached", pgAttached,
 	)
+	return server, nil
+}
+
+// awaitCreate waits for the create action and any follow-up actions, so Create
+// only reports a server that is actually being provisioned. A failed wait still
+// returns the server hcloud accepted: an error would leave it with no provider
+// ID on the NodeClaim, and core deletes a NodeClaim that has not launched within
+// LaunchTimeout without ever calling Delete (#133). Once recorded, a server that
+// never boots is removed through the registration timeout and the NodeClaim
+// finalizer, and a retry would adopt this same server anyway. The exception is
+// a failed action after which hcloud has removed the server, as a placement
+// failure under a stockout does: there is nothing to record, so it is reported
+// as the offering being unavailable and core retries elsewhere at once.
+func (p *Provider) awaitCreate(ctx context.Context, opts CreateOpts, result hcloud.ServerCreateResult) (*hcloud.Server, error) {
+	if p.waiter == nil {
+		return result.Server, nil
+	}
+	actions := make([]*hcloud.Action, 0, 1+len(result.NextActions))
+	if result.Action != nil {
+		actions = append(actions, result.Action)
+	}
+	actions = append(actions, result.NextActions...)
+	if len(actions) == 0 {
+		return result.Server, nil
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, p.budgets.BootWait)
+	defer cancelWait()
+	err := p.waiter.WaitFor(waitCtx, actions...)
+	if err == nil {
+		return result.Server, nil
+	}
+	metrics.RecordServerCreateWaitFailure(waitFailureReason(err))
+	log := logf.FromContext(ctx).WithValues("name", opts.Name, "serverID", result.Server.ID)
+	var actionErr hcloud.ActionError
+	if errors.As(err, &actionErr) {
+		if server, getErr := p.Get(ctx, FormatProviderID(result.Server.ID)); getErr == nil && server == nil {
+			log.Error(err, "create action failed and hcloud removed the server")
+			return nil, offeringUnavailable(fmt.Errorf("create action failed and hcloud removed the server: %w", err), opts.ServerType, opts.Location)
+		}
+	}
+	log.Error(err, "create actions did not complete; returning the accepted server")
 	return result.Server, nil
 }
 
