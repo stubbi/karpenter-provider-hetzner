@@ -43,13 +43,10 @@ The node labels Karpenter's scheduler assumed when it picked the server type —
 registration controller. Rendering them into cloud-init is unnecessary, and
 rendering them *wrongly* is worse than omitting them.
 
-One caveat: hcloud-cloud-controller-manager writes
-`topology.kubernetes.io/zone` at node initialization, and if it wins that race
-it sets the Hetzner **datacenter** (`nbg1-dc3`) where Karpenter's offerings are
-keyed on the **location** (`nbg1`). A node whose zone label is a datacenter
-prices at zero and can never be consolidated. Set
-`HCLOUD_INSTANCES_ZONE_LABEL_ENABLED=false` on the CCM (v1.35.0+) to leave the
-label to Karpenter.
+One caveat: by default hcloud-cloud-controller-manager overwrites
+`topology.kubernetes.io/zone` with the Hetzner datacenter. Run it with
+`HCLOUD_INSTANCES_ZONE_LABEL_ENABLED=false`, as described in
+[hcloud CCM zone label](ccm-zone-label.md).
 
 ### What you must render — the unregistered taint
 
