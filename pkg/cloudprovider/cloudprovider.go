@@ -568,8 +568,16 @@ func (cp *CloudProvider) IsDrifted(ctx context.Context, nodeClaim *karpv1.NodeCl
 	// matching on the server. Extra labels on the server (karpenter management,
 	// offering labels, etc.) are permitted and do not count as drift. Empty/nil
 	// spec labels means nothing is required — skip the check.
+	//
+	// The keys the provider sets itself are skipped. Admission refuses them, but
+	// a NodeClass admitted before that rule can still carry one, and create never
+	// applies it: comparing it would report every server as drifted from launch,
+	// its replacement too (#147).
 	if len(nodeClass.Spec.Labels) > 0 {
 		for k, want := range nodeClass.Spec.Labels {
+			if apiv1.IsProviderServerLabel(k) {
+				continue
+			}
 			if got, ok := server.Labels[k]; !ok || got != want {
 				return logDrift(DriftLabels, nodeClaim.Status.ProviderID), nil
 			}

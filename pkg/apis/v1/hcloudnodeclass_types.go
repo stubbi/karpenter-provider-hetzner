@@ -69,6 +69,11 @@ type HCloudNodeClassSpec struct {
 	// +optional
 	PlacementGroupIDs []int64 `json:"placementGroupIDs,omitempty"`
 
+	// Labels are extra hcloud labels set on every server. The keys the provider
+	// sets itself (karpenter.sh/managed-by, karpenter.sh/cluster,
+	// karpenter.sh/nodeclaim and karpenter.sh/nodepool) are refused: the
+	// provider would overwrite them on every server it creates.
+	// +kubebuilder:validation:XValidation:message="labels must not set the keys the provider sets on every server: karpenter.sh/managed-by, karpenter.sh/cluster, karpenter.sh/nodeclaim, karpenter.sh/nodepool",rule="!self.exists(k, k in ['karpenter.sh/managed-by','karpenter.sh/cluster','karpenter.sh/nodeclaim','karpenter.sh/nodepool'])"
 	// +optional
 	Labels map[string]string `json:"labels,omitempty"`
 

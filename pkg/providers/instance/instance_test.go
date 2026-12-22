@@ -174,6 +174,47 @@ func TestCreate_CustomLabelsPreserved(t *testing.T) {
 	}
 }
 
+// spec.labels can still carry a key the provider sets on NodeClasses admitted
+// before the CEL rule (#147). The server gets the provider's value, and none at
+// all for a key this create has nothing to set for, never the NodeClass's.
+func TestCreate_ProviderLabelKeysInSpecLabelsIgnored(t *testing.T) {
+	spec := map[string]string{"env": "prod"}
+	for _, k := range apiv1.ProviderServerLabels {
+		spec[k] = "from-spec"
+	}
+	for name, tc := range map[string]struct {
+		nodePool string
+		want     map[string]string // provider keys; absent means no label
+	}{
+		"with a node pool": {"my-pool", map[string]string{
+			apiv1.ServerLabelManagedBy: apiv1.ServerValueManagedBy, apiv1.ServerLabelCluster: "test-cluster",
+			apiv1.ServerLabelNodeClaim: "my-claim", apiv1.ServerLabelNodePool: "my-pool"}},
+		"without a node pool": {"", map[string]string{
+			apiv1.ServerLabelManagedBy: apiv1.ServerValueManagedBy, apiv1.ServerLabelCluster: "test-cluster",
+			apiv1.ServerLabelNodeClaim: "my-claim"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewProvider(newMockServerClient(), "test-cluster")
+			server, err := p.Create(context.Background(), CreateOpts{
+				Name: "my-claim", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1},
+				Labels: spec, NodeClaim: "my-claim", NodePool: tc.nodePool,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range apiv1.ProviderServerLabels {
+				got, ok := server.Labels[k]
+				if want, set := tc.want[k]; ok != set || got != want {
+					t.Errorf("server label %s = %q (set: %v), want %q (set: %v)", k, got, ok, want, set)
+				}
+			}
+			if server.Labels["env"] != "prod" {
+				t.Errorf("user label env = %q, want prod", server.Labels["env"])
+			}
+		})
+	}
+}
+
 // ownedServer is a server this provider (cluster "test-cluster") created.
 func ownedServer(id int64, name string) *hcloud.Server {
 	return &hcloud.Server{ID: id, Name: name, Labels: map[string]string{
