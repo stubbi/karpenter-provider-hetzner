@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/deadline"
 )
@@ -87,7 +88,7 @@ func TestBudgets_EachCallClassGetsItsOwnDeadline(t *testing.T) {
 		return nil
 	}))
 
-	s, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+	s, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestCreate_SubmissionBudgetDoesNotCancelBootWait(t *testing.T) {
 		}
 	})).WithBudgets(deadline.Budgets{Read: time.Second, Delete: time.Second, CreateSubmit: 20 * time.Millisecond, BootWait: 5 * time.Second})
 
-	if _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"}); err != nil {
+	if _, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"}); err != nil {
 		t.Fatalf("boot wait was cut short by the submission budget: %v", err)
 	}
 	if c.createCtx.Err() == nil {
@@ -146,7 +147,7 @@ func TestCreate_CallerCancellationStillEndsBootWait(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	server, err := p.Create(ctx, CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+	server, _, err := p.Create(ctx, CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
 	if err != nil || server == nil {
 		t.Fatalf("Create = (%v, %v), want the accepted server and no error", server, err)
 	}
@@ -180,7 +181,7 @@ func TestBudgets_HungCallsReturnOnTheirBudget(t *testing.T) {
 	hung := &ctxServerClient{mockServerClient: newMockServerClient(), hang: true}
 	p := NewProvider(hung, "test-cluster").WithBudgets(small)
 	run("create submission", func() error {
-		_, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+		_, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
 		return err
 	})
 	run("get", func() error { _, err := p.Get(context.Background(), FormatProviderID(1)); return err })
@@ -198,10 +199,51 @@ func TestBudgets_HungCallsReturnOnTheirBudget(t *testing.T) {
 		return waitErr
 	})).WithBudgets(small)
 	run("boot wait", func() error {
-		server, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
+		server, _, err := pw.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1"})
 		if err != nil || server == nil {
 			t.Errorf("boot wait: Create = (%v, %v), want the accepted server and no error", server, err)
 		}
 		return waitErr
 	})
+}
+
+// The lookup after a capacity error runs under the submission budget, like the
+// create it follows: a list that never answers ends with that budget, as a
+// retryable error rather than the capacity error (#146).
+func TestCreate_CapacityErrorLookupWithinSubmitBudget(t *testing.T) {
+	sc := &ctxServerClient{mockServerClient: newMockServerClient()}
+	sc.createErr = hcloud.Error{Code: hcloud.ErrorCodeResourceUnavailable, Message: "unavailable"}
+	p := NewProvider(sc, "test-cluster").WithBudgets(deadline.Budgets{
+		Read: time.Minute, Delete: time.Minute, CreateSubmit: 200 * time.Millisecond, BootWait: time.Minute,
+	})
+	var lists int
+	hanging := &hangSecondList{ctxServerClient: sc, lists: &lists}
+	p.client = hanging
+	start := time.Now()
+	_, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", NodeClaim: "n"})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("Create took %s, want it bounded by the 200ms submission budget", took)
+	}
+	if err == nil || karpcp.IsInsufficientCapacityError(err) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want a plain error carrying the deadline", err)
+	}
+	if lists != 2 {
+		t.Errorf("%d list calls, want 2", lists)
+	}
+}
+
+// hangSecondList answers the first list (the pre-create lookup) and blocks the
+// second until its context is done.
+type hangSecondList struct {
+	*ctxServerClient
+	lists *int
+}
+
+func (h *hangSecondList) AllWithOpts(ctx context.Context, opts hcloud.ServerListOpts) ([]*hcloud.Server, error) {
+	*h.lists++
+	if *h.lists == 2 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.ctxServerClient.AllWithOpts(ctx, opts)
 }

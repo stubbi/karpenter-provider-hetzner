@@ -93,6 +93,8 @@ type fakeServerClient struct {
 	// getCalls and listCalls count API reads, for request-budget tests.
 	getCalls  int
 	listCalls int
+	// listErr, when set, fails every list.
+	listErr error
 }
 
 func (f *fakeServerClient) lastUserData() string {
@@ -133,6 +135,9 @@ func (f *fakeServerClient) GetByID(_ context.Context, id int64) (*hcloud.Server,
 
 func (f *fakeServerClient) AllWithOpts(_ context.Context, opts hcloud.ServerListOpts) ([]*hcloud.Server, error) {
 	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	out := make([]*hcloud.Server, 0, len(f.servers))
 	for _, s := range f.servers {
 		if matchesLabelSelector(s.Labels, opts.LabelSelector) {

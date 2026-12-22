@@ -271,11 +271,12 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 			// try another shape; anything else parks it in Launched=Unknown and requeues
 			// forever. This branch also reports reason=nodeclass_not_ready rather than
 			// blaming capacity.
-			return nil, karpcp.NewNodeClassNotReadyError(fmt.Errorf(
+			return cp.adoptOrFail(prepCtx, nodeClaim, nodeClass, instanceTypes, karpcp.NewNodeClassNotReadyError(fmt.Errorf(
 				"no instance type satisfies requirements for nodeclaim %s: HCloudNodeClass %q has no resolved image for architecture %s",
-				nodeClaim.Name, nodeClass.Name, strings.Join(sets.List(archsMissingImages), ", ")))
+				nodeClaim.Name, nodeClass.Name, strings.Join(sets.List(archsMissingImages), ", "))))
 		}
-		return nil, karpcp.NewInsufficientCapacityError(fmt.Errorf("no instance type satisfies requirements for nodeclaim %s", nodeClaim.Name))
+		return cp.adoptOrFail(prepCtx, nodeClaim, nodeClass, instanceTypes,
+			karpcp.NewInsufficientCapacityError(fmt.Errorf("no instance type satisfies requirements for nodeclaim %s", nodeClaim.Name)))
 	}
 
 	// Determine architecture from the selected instance type.
@@ -295,6 +296,9 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 	// path resolveImage reports the architecture the entry was filed under, not one read
 	// back from hcloud.
 	image, err := cp.resolveImage(prepCtx, nodeClass, hcloudArch)
+	if karpcp.IsNodeClassNotReadyError(err) {
+		return cp.adoptOrFail(prepCtx, nodeClaim, nodeClass, instanceTypes, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -316,8 +320,9 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 	// its own.
 	cancelPrep()
 
-	// Create the server.
-	server, err := cp.instanceProvider.Create(ctx, instance.CreateOpts{
+	// Create the server, or adopt the one an earlier attempt created.
+	hash := nodeClass.Hash()
+	server, adopted, err := cp.instanceProvider.Create(ctx, instance.CreateOpts{
 		Name:                   nodeClaim.Name,
 		ServerType:             selected.Name,
 		Location:               location,
@@ -333,6 +338,7 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 		PlacementGroupIDs:      nodeClass.Spec.PlacementGroupIDs,
 		EnablePublicIPv4:       nodeClass.Spec.PublicIPv4Enabled(),
 		EnablePublicIPv6:       nodeClass.Spec.PublicIPv6Enabled(),
+		NodeClassHash:          hash,
 	})
 	if err != nil {
 		// Quarantine only what the error itself names. Quota exhaustion, a bad
@@ -344,17 +350,29 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 		}
 		return nil, fmt.Errorf("creating server: %w", err)
 	}
+	if adopted {
+		return cp.describeAdopted(ctx, nodeClaim, nodeClass, instanceTypes, server)
+	}
+	// The hash is computed from the spec actually used above rather than copied from
+	// the NodeClass annotation, which may still describe the previous spec if the hash
+	// controller has not caught up.
+	return hydrate(nodeClaim, selected, offering, hash, server), nil
+}
 
+// hydrate builds the NodeClaim core persists for server (PopulateNodeClaimDetails):
+// labels, capacity and allocatable from the instance type and offering the server
+// runs as, and the NodeClass hash it was built from.
+func hydrate(nodeClaim *karpv1.NodeClaim, it *karpcp.InstanceType, offering *karpcp.Offering, hash string, server *hcloud.Server) *karpv1.NodeClaim {
 	// Build labels from instance type requirements.
 	labels := map[string]string{}
-	for key, req := range selected.Requirements {
+	for key, req := range it.Requirements {
 		if req.Operator() == corev1.NodeSelectorOpIn {
 			labels[key] = req.Values()[0]
 		}
 	}
 	// Overlay offering-specific labels (zone, capacity-type) from the offering the server
-	// was launched into, so the zone label always matches where the server actually is:
-	// karpenter core resolves a node's offering by that label to price it for consolidation.
+	// runs in, so the zone label always matches where the server actually is: karpenter
+	// core resolves a node's offering by that label to price it for consolidation.
 	for _, req := range offering.Requirements {
 		labels[req.Key] = req.Any()
 	}
@@ -363,26 +381,107 @@ func (cp *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim
 		labels[k] = v
 	}
 
-	// Build the hydrated NodeClaim.
 	created := nodeClaim.DeepCopy()
 	created.Labels = labels
-	// Record the hash of the node class this server was built from. Computed from the
-	// spec actually used above rather than copied from the NodeClass annotation, which
-	// may still describe the previous spec if the hash controller has not caught up:
-	// core persists these annotations onto the NodeClaim (PopulateNodeClaimDetails).
 	if created.Annotations == nil {
 		created.Annotations = map[string]string{}
 	}
-	created.Annotations[apiv1.AnnotationNodeClassHash] = nodeClass.Hash()
+	created.Annotations[apiv1.AnnotationNodeClassHash] = hash
 	created.Annotations[apiv1.AnnotationNodeClassHashVersion] = apiv1.NodeClassHashVersion
 	created.Status.ProviderID = instance.FormatProviderID(server.ID)
-	created.Status.Capacity = selected.Capacity
-	created.Status.Allocatable = selected.Allocatable()
+	created.Status.Capacity = it.Capacity
+	created.Status.Allocatable = it.Allocatable()
 	if server.Image != nil {
 		created.Status.ImageID = strconv.FormatInt(server.Image.ID, 10)
 	}
+	return created
+}
 
-	return created, nil
+// ReasonAdoptedServerNotInNodeClass is the Launched reason when the server an earlier
+// attempt created for the NodeClaim runs as an offering the NodeClass no longer has.
+const ReasonAdoptedServerNotInNodeClass = "AdoptedServerNotInNodeClass"
+
+// describeAdopted builds the NodeClaim for a server an earlier attempt created for
+// it. That attempt chose the offering with its own view of the unavailable cache,
+// which a restart empties and other launches change, and built the server from the
+// NodeClass as it was then. So the server is described by itself (#145):
+//
+//   - its server type and location pick the instance type and offering from this
+//     NodeClass's catalogue, which lists every priced offering, available or not,
+//     so a quarantine does not hide it; capacity and allocatable follow from that;
+//   - the NodeClass hash is the one the server was created with (its label). A
+//     server without one under the current scheme gets NodeClassHashUnknown, so
+//     NodeClass drift replaces it rather than presenting it as the current spec.
+//
+// A server whose offering the NodeClass no longer lists (a location removed from
+// spec.locations, a server type hcloud stopped pricing) or that does not satisfy the
+// NodeClaim's requirements is not adopted, and nothing is deleted here: the launch
+// fails with a CreateError, which core retries until its launch timeout, and the
+// orphan sweep reclaims the server after the NodeClaim is gone. The NodeClaim never
+// records a type, zone or capacity its server does not have.
+func (cp *CloudProvider) describeAdopted(ctx context.Context, nodeClaim *karpv1.NodeClaim,
+	nodeClass *apiv1.HCloudNodeClass, instanceTypes []*karpcp.InstanceType, server *hcloud.Server) (*karpv1.NodeClaim, error) {
+	log := logf.FromContext(ctx).WithValues("serverID", server.ID, "nodeClaim", nodeClaim.Name)
+	if server.ServerType == nil || server.Location == nil {
+		return nil, fmt.Errorf("adopting server %d for nodeclaim %s: hcloud returned it without a server type or location", server.ID, nodeClaim.Name)
+	}
+	serverType, location := server.ServerType.Name, server.Location.Name
+	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
+	it, offering := offeringOf(instanceTypes, serverType, location)
+	if it == nil || !reqs.IsCompatible(it.Requirements, scheduling.AllowUndefinedWellKnownLabels) ||
+		!reqs.IsCompatible(offering.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+		msg := fmt.Sprintf("server %d, created for this NodeClaim by an earlier attempt, is %s in %s, which HCloudNodeClass %q does not offer "+
+			"or the NodeClaim does not allow; it is left for the orphan sweep", server.ID, serverType, location, nodeClass.Name)
+		log.Info("not adopting server", "reason", msg)
+		return nil, karpcp.NewCreateError(fmt.Errorf("adopting server %d for nodeclaim %s: %s", server.ID, nodeClaim.Name, msg),
+			ReasonAdoptedServerNotInNodeClass, msg)
+	}
+	hash := server.Labels[apiv1.ServerLabelNodeClassHash]
+	if hash == "" || server.Labels[apiv1.ServerLabelNodeClassHashVersion] != apiv1.NodeClassHashVersion {
+		log.Info("adopted server carries no NodeClass hash of the current scheme; NodeClass drift will replace it",
+			"hashVersion", server.Labels[apiv1.ServerLabelNodeClassHashVersion])
+		hash = apiv1.NodeClassHashUnknown
+	}
+	return hydrate(nodeClaim, it, offering, hash, server), nil
+}
+
+// offeringOf returns the instance type named serverType and its offering in location,
+// or nil when the catalogue has no such offering.
+func offeringOf(instanceTypes []*karpcp.InstanceType, serverType, location string) (*karpcp.InstanceType, *karpcp.Offering) {
+	for _, it := range instanceTypes {
+		if it.Name != serverType {
+			continue
+		}
+		for _, o := range it.Offerings {
+			if o.Zone() == location {
+				return it, o
+			}
+		}
+	}
+	return nil, nil
+}
+
+// adoptOrFail returns failure, an error on which core deletes the NodeClaim, unless
+// hcloud holds a server for the NodeClaim. An earlier attempt can have created one
+// that was never recorded (a restart during the boot wait, a lost response), and
+// by this retry the offerings may all be quarantined or the image gone: failing
+// then would leave that server to the orphan sweep (#146). The server is adopted
+// as describeAdopted describes it. The lookup runs under the caller's preparation
+// budget and is scoped to this cluster's servers labelled for the NodeClaim. If it
+// fails, the launch fails with a plain, retryable error instead of failure, so core
+// keeps the NodeClaim rather than deleting it on an answer that could not be checked.
+func (cp *CloudProvider) adoptOrFail(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *apiv1.HCloudNodeClass,
+	instanceTypes []*karpcp.InstanceType, failure error) (*karpv1.NodeClaim, error) {
+	server, err := cp.instanceProvider.FindForNodeClaim(ctx, nodeClaim.Name)
+	if err != nil {
+		return nil, fmt.Errorf("%w; retried rather than failed with: %v", err, failure)
+	}
+	if server == nil {
+		return nil, failure
+	}
+	logf.FromContext(ctx).Info("adopting server already created for this nodeclaim instead of failing its launch",
+		"serverID", server.ID, "nodeClaim", nodeClaim.Name, "error", failure.Error())
+	return cp.describeAdopted(ctx, nodeClaim, nodeClass, instanceTypes, server)
 }
 
 // Delete terminates the server backing the given NodeClaim.
