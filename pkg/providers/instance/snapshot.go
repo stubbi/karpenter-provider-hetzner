@@ -16,14 +16,20 @@ import (
 // project budget on its own (#126). GetForDrift serves them from one shared list of
 // this cluster's servers instead, so their cost no longer depends on pod churn.
 const (
-	// DefaultSnapshotTTL bounds how stale a drift check may be while the API answers.
-	// Drift is not urgent: core already requeues every NodeClaim's drift check every
-	// few minutes.
+	// DefaultSnapshotTTL bounds the age of the copy a drift check is served while the
+	// API answers. Drift is not urgent: core already requeues every NodeClaim's drift
+	// check every few minutes.
+	//
+	// Both ages here count from fetchedAt, when the list completed. The list saw hcloud
+	// up to refreshTimeout earlier, and hcloud's list may itself lag behind changes, so
+	// the data a check acts on can be older by that much: TTL + refreshTimeout (2 min)
+	// while the API answers, snapshotMaxAge + refreshTimeout (11 min) while refreshes
+	// fail, plus the list's lag. hack/tla/drift-snapshot checks these bounds.
 	DefaultSnapshotTTL = time.Minute
-	// snapshotMaxAge bounds how stale a drift check may be while refreshes fail. Up to
-	// this age the previous copy is served; beyond it every check returns the refresh
-	// error, so IsDrifted makes no disruption decision on old state. It is longer than
-	// snapshotBackoffMax, so one slow retry does not fail checks.
+	// snapshotMaxAge bounds the age of the copy a drift check is served while refreshes
+	// fail. Up to this age the previous copy is served; beyond it every check returns
+	// the refresh error, so IsDrifted makes no disruption decision on old state. It is
+	// longer than snapshotBackoffMax, so one slow retry does not fail checks.
 	snapshotMaxAge = 10 * time.Minute
 	// After a failed request no request of the same kind is made for
 	// snapshotBackoffMin, doubling per consecutive failure up to snapshotBackoffMax, so
