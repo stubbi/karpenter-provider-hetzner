@@ -137,6 +137,23 @@ var (
 		Help:      "Total number of Hetzner server creates whose create actions did not complete, by reason (timeout, canceled, failed, error).",
 	}, []string{"reason"})
 
+	// nodesPriceUnresolved counts registered Karpenter nodes that core prices at
+	// zero, by reason. Consolidation never replaces such a node.
+	nodesPriceUnresolved = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "karpenter_hetzner",
+		Name:      "nodes_price_unresolved",
+		Help:      "Registered Karpenter nodes whose price does not resolve to an offering, by reason. Karpenter does not consolidate them.",
+	}, []string{"reason"})
+
+	// priceHealthLastSuccess is when the price health scan last completed, 0 before
+	// the first. The gauge above keeps its values when a scan fails, so this is
+	// what says whether they are current.
+	priceHealthLastSuccess = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "karpenter_hetzner",
+		Name:      "price_health_last_success_timestamp_seconds",
+		Help:      "Unix time of the last completed node price health scan.",
+	})
+
 	// imageCacheTotal counts image-resolution cache lookups by result (hit|miss).
 	imageCacheTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "karpenter_hetzner",
@@ -171,7 +188,19 @@ func init() {
 		imageCacheTotal,
 		orphanedServersReclaimedTotal,
 		serverCreateWaitFailuresTotal,
+		nodesPriceUnresolved,
+		priceHealthLastSuccess,
 	)
+}
+
+// SetNodesPriceUnresolved records how many nodes currently fail to price for reason.
+func SetNodesPriceUnresolved(reason string, n int) {
+	nodesPriceUnresolved.WithLabelValues(reason).Set(float64(n))
+}
+
+// SetPriceHealthLastSuccess records when a price health scan completed.
+func SetPriceHealthLastSuccess(t time.Time) {
+	priceHealthLastSuccess.Set(float64(t.Unix()))
 }
 
 // RecordServerCreateWaitFailure records a create whose action wait ended
