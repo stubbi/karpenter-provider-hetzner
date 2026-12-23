@@ -19,6 +19,7 @@ import (
 	hetznercp "github.com/paperclipinc/karpenter-provider-hetzner/pkg/cloudprovider"
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/controllers/nodeclass"
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/controllers/orphan"
+	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/controllers/pricehealth"
 	hetznerop "github.com/paperclipinc/karpenter-provider-hetzner/pkg/operator"
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/providers/imagefamily"
 	"github.com/paperclipinc/karpenter-provider-hetzner/pkg/providers/instance"
@@ -89,6 +90,9 @@ func main() {
 		// Keeps the NodeClass hash current and stamps NodeClaims launched before it
 		// existed, so NodeClass drift never rolls a fleet on upgrade.
 		nodeclass.NewHashController(op.GetClient()),
+		// Reports nodes core prices at zero and so never consolidates (#54). Takes
+		// the decorated provider: that is the catalogue core prices against.
+		pricehealth.NewController(op.GetClient(), cloudProvider, op.Clock.Now),
 	}
 	if cfg.OrphanGCEnabled {
 		// Reclaims servers created for a NodeClaim that no longer exists and that

@@ -171,3 +171,25 @@ done
 ```
 
 No output means they all match.
+
+## Monitoring
+
+The provider runs the same price lookup Karpenter's consolidation runs, over every registered Karpenter node, every 5 minutes. It only reads; it never changes a label. Nodes Karpenter did not launch are never consolidated, so they are not checked; for those, see [Nodes Karpenter does not register](#nodes-karpenter-does-not-register).
+
+- `karpenter_hetzner_nodes_price_unresolved{reason}` counts nodes Karpenter prices at zero and so never consolidates:
+  - `label_missing`: the Node has no zone, capacity-type or instance-type label. Registration copies them from the NodeClaim, so something removed one afterwards.
+  - `offering_unresolved`: the zone has no priced offering for the instance type in the NodePool's NodeClass, for example a datacenter zone (`nbg1-dc3`) or a location removed from `spec.locations`.
+  - `instance_type_unknown`: the instance type is not in the NodePool's catalogue.
+- `karpenter_hetzner_price_health_last_success_timestamp_seconds` is when that scan last completed. A failed scan, such as an hcloud error, leaves both metrics at their last values, so check this one before trusting a zero.
+
+The controller logs up to 10 of the affected nodes per scan with their labels and reason. Example alerts:
+
+```yaml
+- alert: KarpenterNodesUnpriced
+  expr: sum(karpenter_hetzner_nodes_price_unresolved) > 0
+  for: 30m
+- alert: KarpenterPriceHealthStale
+  expr: time() - max(karpenter_hetzner_price_health_last_success_timestamp_seconds) > 1800
+```
+
+Only the leader replica scans. The timestamp reads 0 until a scan completes, including on replicas that are not the leader, so the stale alert takes the `max` across replicas. That also covers a controller that never completes a scan.
