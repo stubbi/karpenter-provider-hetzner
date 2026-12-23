@@ -163,7 +163,7 @@ Provisioned nodes carry, in addition to the well-known Karpenter labels:
 | `placementGroupIDs` | `[]int64` | no | — | Existing spread placement groups (e.g. from Terraform) to use instead of provider-managed ones. Servers go into the least-full listed group; the provider never creates or deletes groups for this list, and a launch fails once every listed group holds 10 servers. Cannot be combined with `placementGroupStrategy: none`. |
 | `enablePublicIPv4` | `*bool` | no | `true` | Attach a public IPv4 (billed separately by Hetzner). Set `false` on private-network clusters to drop the charge. |
 | `enablePublicIPv6` | `*bool` | no | `true` | Attach a public IPv6. |
-| `labels` | `map[string]string` | no | — | Extra hcloud labels on the Hetzner server (useful for cost attribution or firewall label-selectors) |
+| `labels` | `map[string]string` | no | — | Extra hcloud labels on the Hetzner server (useful for cost attribution or firewall label-selectors). The keys the provider sets on every server itself, `karpenter.sh/managed-by`, `karpenter.sh/cluster`, `karpenter.sh/nodeclaim` and `karpenter.sh/nodepool`, are refused; see [Provider-owned label keys](#provider-owned-label-keys). |
 | `userData` | `string` | no | — | Inline cloud-init / Talos machine config. Overridden by `userDataSecretRef` when both are set. |
 | `userDataSecretRef` | `object {namespace, name, key}` | no | — | Source `userData` from a Secret instead of inline. The Secret is read at server-create time; its value never appears in the NodeClass spec or git. Takes precedence over `userData`. |
 | `kubelet` | `object {systemReserved, kubeReserved, evictionHard, maxPods}` | no | `kubeReserved: {cpu: 100m, memory: 100Mi}` | The reservations your `userData` configures on the kubelet, so Karpenter subtracts them from allocatable. Descriptive only, the provider does not configure the kubelet: keep it in agreement with your bootstrap. Without it (or with it empty) only the default shown is subtracted; once it declares anything, it is taken at its word. `evictionHard` takes a quantity or a percentage of capacity, without the kubelet flag's `<`; a signal you leave out is assumed at the kubelet default (`memory.available: 100Mi`, `nodefs.available: 10%`), so declare `"0%"` for one your kubelet does not enforce. To read the values off a running node on any distribution: `kubectl get --raw /api/v1/nodes/<node>/proxy/configz \| jq '.kubeletconfig \| {systemReserved, kubeReserved, evictionHard, maxPods}'`. `maxPods` (1-1024, default 110) is the pod capacity Karpenter advertises; set it to your kubelet's `maxPods`. It does not affect how reservations are read. |
@@ -180,6 +180,22 @@ A node is replaced (`Drifted`) when it no longer matches its NodeClass:
 - **Observed on the server**: network, firewalls (every declared one attached), location (still allowed), labels (every declared one present) and server type are compared live, which also catches out-of-band changes.
 - **Image**: compared against the image the NodeClass resolves now for the node's architecture, **only when `imageSelector` pins it** with `version` or `selector`. A bare selector means "the newest matching image", and following it would roll the whole fleet whenever someone uploads a matching snapshot, so it never drifts on image. To roll nodes onto a new image, pin the selector and change the pin.
 - **Not observable on the server**: `userData`, `userDataSecretRef` (the reference, not the Secret's contents), `sshKeyIDs`, `placementGroupStrategy`, `enablePublicIPv4` and `enablePublicIPv6` are hashed. The hash is recorded on each NodeClaim at launch (`karpenter.hetzner.cloud/nodeclass-hash`), and an edit to any of these fields rolls nodes. Rotating the contents of a userData Secret does not; change the reference to roll deliberately. `kubelet` and `vmMemoryOverheadPercent` only describe nodes to the scheduler, so they do not roll nodes.
+
+#### Provider-owned label keys
+
+`spec.labels` cannot set `karpenter.sh/managed-by`, `karpenter.sh/cluster`, `karpenter.sh/nodeclaim` or `karpenter.sh/nodepool`. The provider sets these on every server and finds its servers by them, so a value from the NodeClass was overwritten at create, and label drift then reported every server of that NodeClass as drifted from launch, its replacement too. The CRD now refuses them, and the provider ignores them in a NodeClass admitted before that.
+
+This rule ships in a CRD change, and Helm does not update installed CRDs: apply the new CRD as in [Upgrading](#installation). A NodeClass that already sets one of these keys stays valid, because Kubernetes 1.30 and later ratchet CRD validation: the provider can still write its annotations and status, and edits that leave `spec.labels` alone are admitted. An edit to `spec.labels` that keeps the key is refused. Remove the key to correct the NodeClass; this replaces no node, since labels are not part of the NodeClass hash and drift already ignores the key. To find such NodeClasses and remove the key, for example `karpenter.sh/nodepool`:
+
+```bash
+kubectl get hcloudnodeclasses -o json | jq -r '.items[]
+  | select((.spec.labels // {}) | keys | any(. == "karpenter.sh/managed-by" or . == "karpenter.sh/cluster"
+      or . == "karpenter.sh/nodeclaim" or . == "karpenter.sh/nodepool"))
+  | .metadata.name'
+kubectl patch hcloudnodeclass <name> --type=json -p '[{"op":"remove","path":"/spec/labels/karpenter.sh~1nodepool"}]'
+```
+
+If the NodeClass lives in Git, remove the key there instead, or your GitOps tool's next apply is refused.
 
 On upgrade to the first release with the hash, existing NodeClaims have no recorded hash. They are not treated as drifted. The provider records the current hash on them instead, so upgrading replaces nothing and the first NodeClass edit after that rolls them.
 

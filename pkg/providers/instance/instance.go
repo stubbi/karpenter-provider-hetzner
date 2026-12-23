@@ -214,8 +214,14 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 			return existing, nil
 		}
 	}
-	labels := make(map[string]string, len(opts.Labels)+3)
+	labels := make(map[string]string, len(opts.Labels)+4)
 	for k, v := range opts.Labels {
+		// The provider's own keys come from the provider alone, also when this
+		// create has no NodePool to set (#147). Admission refuses them in
+		// spec.labels; a NodeClass admitted before that rule may still carry one.
+		if apiv1.IsProviderServerLabel(k) {
+			continue
+		}
 		labels[k] = v
 	}
 	labels[apiv1.ServerLabelManagedBy] = apiv1.ServerValueManagedBy

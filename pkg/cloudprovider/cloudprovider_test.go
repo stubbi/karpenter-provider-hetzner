@@ -801,6 +801,39 @@ func TestIsDrifted_Labels_Empty(t *testing.T) {
 	}
 }
 
+// A NodeClass admitted before spec.labels refused the provider's own keys can
+// still name one (#147). Create never applies it, so comparing it would report a
+// server just launched from the current NodeClass as LabelsDrift, and its
+// replacement too.
+func TestIsDrifted_ProviderLabelKeyInSpecLabels(t *testing.T) {
+	for _, key := range apiv1.ProviderServerLabels {
+		t.Run(key, func(t *testing.T) {
+			nc := withResolvedImages(baselineNodeClass(),
+				apiv1.ResolvedImage{Architecture: string(hcloud.ArchitectureX86), ImageID: 42})
+			nc.Spec.NetworkID = 0 // the fake servers carry no private network
+			nc.Spec.Labels = map[string]string{key: "batch", "env": "prod"}
+			cp, fsc, _ := buildCPWithTypes(t, nc, []*hcloud.ServerType{cx22Type()})
+			claim := createNodeClaim()
+			claim.Labels = map[string]string{karpv1.NodePoolLabelKey: "default"}
+			created, err := cp.Create(context.Background(), claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason, err := cp.IsDrifted(context.Background(), created); err != nil || reason != "" {
+				t.Fatalf("IsDrifted = %q, %v for a server just launched from the NodeClass, want no drift", reason, err)
+			}
+
+			// An ordinary label on the same NodeClass still drifts.
+			for _, s := range fsc.servers {
+				s.Labels["env"] = "staging"
+			}
+			if reason, err := cp.IsDrifted(context.Background(), created); err != nil || reason != cloudprovider.DriftLabels {
+				t.Errorf("IsDrifted = %q, %v after env changed on the server, want %s", reason, err, cloudprovider.DriftLabels)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Price-based selection
 // ---------------------------------------------------------------------------
