@@ -108,6 +108,10 @@ type CreateOpts struct {
 	PlacementGroupIDs []int64
 	EnablePublicIPv4  bool
 	EnablePublicIPv6  bool
+	// NodeClassHash is the hash of the NodeClass spec the server is built from.
+	// It is recorded on the server with the current hashing scheme, so an attempt
+	// that adopts the server later can read it back (#145).
+	NodeClassHash string
 }
 
 // placementGroupName returns the deterministic placement group name for a node
@@ -123,16 +127,19 @@ func placementGroupName(clusterName, nodePool string) string {
 }
 
 // Create provisions a new Hetzner server, merging Karpenter management labels.
-func (p *Provider) Create(ctx context.Context, opts CreateOpts) (*hcloud.Server, error) {
+// adopted reports that the server is one an earlier attempt created for the
+// NodeClaim, found instead of creating another: it was built from that attempt's
+// offering and NodeClass, which need not be this call's (#145).
+func (p *Provider) Create(ctx context.Context, opts CreateOpts) (server *hcloud.Server, adopted bool, err error) {
 	start := time.Now()
-	server, err := p.create(ctx, opts)
+	server, adopted, err = p.create(ctx, opts)
 	result := metrics.ResultSuccess
 	if err != nil {
 		result = metrics.ResultError
 		metrics.RecordServerCreateError(errorCode(err))
 	}
 	metrics.RecordServerCreate(result, time.Since(start))
-	return server, err
+	return server, adopted, err
 }
 
 // errorCode returns the hcloud error code in err's chain, or "other": a bounded
@@ -163,13 +170,15 @@ func waitFailureReason(err error) string {
 	}
 }
 
-// findForNodeClaim returns the server this cluster already created for a
+// FindForNodeClaim returns the server this cluster already created for a
 // NodeClaim, or nil. Every server carries the karpenter.sh/nodeclaim label, so a
 // create that is retried after hcloud accepted it -- the status patch failed, the
 // context was cancelled by a rolling update or a leader handover, the process
 // died -- finds the first attempt's server here instead of creating a second one
-// and orphaning the first (#61).
-func (p *Provider) findForNodeClaim(ctx context.Context, nodeClaim string) (*hcloud.Server, error) {
+// and orphaning the first (#61). The lookup is scoped to this cluster's servers
+// labelled for the NodeClaim, and an error means the answer is unknown, never
+// that there is no server.
+func (p *Provider) FindForNodeClaim(ctx context.Context, nodeClaim string) (*hcloud.Server, error) {
 	servers, err := p.client.AllWithOpts(ctx, hcloud.ServerListOpts{
 		ListOpts: hcloud.ListOpts{
 			LabelSelector: fmt.Sprintf("%s=%s,%s=%s,%s=%s",
@@ -193,7 +202,7 @@ func (p *Provider) findForNodeClaim(ctx context.Context, nodeClaim string) (*hcl
 }
 
 // create is the internal implementation of Create, instrumented by Create().
-func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server, error) {
+func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server, bool, error) {
 	log := logf.FromContext(ctx)
 	// Everything up to hcloud accepting the request (the adoption lookup,
 	// placement-group resolution and servers.Create) runs under the submission
@@ -204,18 +213,24 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 	submitCtx, cancelSubmit := context.WithTimeout(ctx, p.budgets.CreateSubmit)
 	defer cancelSubmit()
 	if opts.NodeClaim != "" {
-		existing, err := p.findForNodeClaim(submitCtx, opts.NodeClaim)
+		existing, err := p.FindForNodeClaim(submitCtx, opts.NodeClaim)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if existing != nil {
 			log.Info("adopting server already created for this nodeclaim",
 				"name", opts.Name, "serverID", existing.ID, "nodeClaim", opts.NodeClaim)
-			return existing, nil
+			return existing, true, nil
 		}
 	}
-	labels := make(map[string]string, len(opts.Labels)+3)
+	labels := make(map[string]string, len(opts.Labels)+len(apiv1.ProviderServerLabels))
 	for k, v := range opts.Labels {
+		// The provider's own keys come from the provider alone, also when this
+		// create has no NodePool to set (#147). Admission refuses them in
+		// spec.labels; a NodeClass admitted before that rule may still carry one.
+		if apiv1.IsProviderServerLabel(k) {
+			continue
+		}
 		labels[k] = v
 	}
 	labels[apiv1.ServerLabelManagedBy] = apiv1.ServerValueManagedBy
@@ -225,6 +240,10 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 	}
 	if opts.NodePool != "" {
 		labels[apiv1.ServerLabelNodePool] = opts.NodePool
+	}
+	if opts.NodeClassHash != "" {
+		labels[apiv1.ServerLabelNodeClassHash] = opts.NodeClassHash
+		labels[apiv1.ServerLabelNodeClassHashVersion] = apiv1.NodeClassHashVersion
 	}
 
 	// Build networks list.
@@ -277,7 +296,7 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 			var err error
 			pgID, pgKey, err = p.acquirePlacementGroup(submitCtx, opts, excluded)
 			if err != nil {
-				return nil, fmt.Errorf("resolving placement group: %w", err)
+				return nil, false, fmt.Errorf("resolving placement group: %w", err)
 			}
 			createOpts.PlacementGroup = &hcloud.PlacementGroup{ID: pgID}
 		}
@@ -309,18 +328,7 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 				p.releasePlacementGroup(pgKey, pgID)
 			}
 		}
-		// A duplicate name means an earlier attempt for this NodeClaim got as far
-		// as hcloud, e.g. its create raced this one. Adopt that server rather than
-		// failing the launch and leaving it behind.
-		if opts.NodeClaim != "" && hcloud.IsError(err, hcloud.ErrorCodeUniquenessError) {
-			existing, lookupErr := p.findForNodeClaim(submitCtx, opts.NodeClaim)
-			if lookupErr == nil && existing != nil {
-				log.Info("adopting server after a duplicate-name create",
-					"name", opts.Name, "serverID", existing.ID, "nodeClaim", opts.NodeClaim)
-				return existing, nil
-			}
-		}
-		return nil, MapCreateError(err, opts.ServerType, opts.Location)
+		return p.adoptAfterCreateError(submitCtx, opts, err)
 	}
 	cancelSubmit()
 
@@ -329,7 +337,7 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 		if usePG {
 			p.releasePlacementGroup(pgKey, pgID)
 		}
-		return nil, err
+		return nil, false, err
 	}
 	pgAttached := createOpts.PlacementGroup != nil
 	imageID := int64(0)
@@ -343,7 +351,46 @@ func (p *Provider) create(ctx context.Context, opts CreateOpts) (*hcloud.Server,
 		"imageID", imageID,
 		"placementGroupAttached", pgAttached,
 	)
-	return server, nil
+	return server, false, nil
+}
+
+// adoptAfterCreateError looks for the NodeClaim's server after a create that
+// failed in a way an earlier attempt's server can explain, and adopts it.
+//
+//   - uniqueness_error: an earlier attempt for this NodeClaim got as far as
+//     hcloud, e.g. its create raced this one.
+//   - a capacity error: hcloud-go re-sends a POST whose response timed out, and
+//     the copy can meet the stockout or full location that the first copy's
+//     server caused, if hcloud checks stock before the name. Core deletes the
+//     NodeClaim on a capacity error, which would leave that server to the orphan
+//     sweep (#146).
+//
+// The lookup runs under the submission budget (ctx) and is scoped to this
+// cluster's servers labelled for the NodeClaim. When it finds nothing (a
+// genuine stockout, or a server List does not show yet), the create error
+// stands, and the orphan sweep is the backstop for a lagging List. When it
+// fails, a capacity error is returned as a plain, retryable error instead:
+// failing the launch would make core delete a NodeClaim whose server may exist,
+// and the next attempt looks again before creating. Other errors are retried by
+// core on the same NodeClaim, and the next attempt's pre-create lookup adopts.
+func (p *Provider) adoptAfterCreateError(ctx context.Context, opts CreateOpts, createErr error) (*hcloud.Server, bool, error) {
+	mapped := MapCreateError(createErr, opts.ServerType, opts.Location)
+	duplicate := hcloud.IsError(createErr, hcloud.ErrorCodeUniquenessError)
+	capacity := ClassifyCreateError(createErr).Class == ClassCapacity
+	if opts.NodeClaim == "" || (!duplicate && !capacity) {
+		return nil, false, mapped
+	}
+	existing, err := p.FindForNodeClaim(ctx, opts.NodeClaim)
+	switch {
+	case err == nil && existing != nil:
+		logf.FromContext(ctx).Info("adopting server after a failed create",
+			"name", opts.Name, "serverID", existing.ID, "nodeClaim", opts.NodeClaim, "code", errorCode(createErr))
+		return existing, true, nil
+	case err != nil && capacity:
+		return nil, false, fmt.Errorf("creating server: %w; retried rather than failed as a capacity error, because %w", createErr, err)
+	default:
+		return nil, false, mapped
+	}
 }
 
 // awaitCreate waits for the create action and any follow-up actions, so Create

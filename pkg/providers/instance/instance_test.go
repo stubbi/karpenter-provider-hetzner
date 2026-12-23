@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -125,7 +126,7 @@ func TestCreate_LabelsApplied(t *testing.T) {
 	client := newMockServerClient()
 	p := NewProvider(client, "test-cluster")
 
-	server, err := p.Create(context.Background(), CreateOpts{
+	server, _, err := p.Create(context.Background(), CreateOpts{
 		Name:       "test-node",
 		ServerType: "cx11",
 		Location:   "nbg1",
@@ -159,7 +160,7 @@ func TestCreate_CustomLabelsPreserved(t *testing.T) {
 	client := newMockServerClient()
 	p := NewProvider(client, "test-cluster")
 
-	server, err := p.Create(context.Background(), CreateOpts{
+	server, _, err := p.Create(context.Background(), CreateOpts{
 		Name:       "test-node",
 		ServerType: "cx11",
 		Location:   "nbg1",
@@ -171,6 +172,47 @@ func TestCreate_CustomLabelsPreserved(t *testing.T) {
 	}
 	if server.Labels["env"] != "prod" {
 		t.Errorf("expected custom label env=prod, got %q", server.Labels["env"])
+	}
+}
+
+// spec.labels can still carry a key the provider sets on NodeClasses admitted
+// before the CEL rule (#147). The server gets the provider's value, and none at
+// all for a key this create has nothing to set for, never the NodeClass's.
+func TestCreate_ProviderLabelKeysInSpecLabelsIgnored(t *testing.T) {
+	spec := map[string]string{"env": "prod"}
+	for _, k := range apiv1.ProviderServerLabels {
+		spec[k] = "from-spec"
+	}
+	for name, tc := range map[string]struct {
+		nodePool string
+		want     map[string]string // provider keys; absent means no label
+	}{
+		"with a node pool": {"my-pool", map[string]string{
+			apiv1.ServerLabelManagedBy: apiv1.ServerValueManagedBy, apiv1.ServerLabelCluster: "test-cluster",
+			apiv1.ServerLabelNodeClaim: "my-claim", apiv1.ServerLabelNodePool: "my-pool"}},
+		"without a node pool": {"", map[string]string{
+			apiv1.ServerLabelManagedBy: apiv1.ServerValueManagedBy, apiv1.ServerLabelCluster: "test-cluster",
+			apiv1.ServerLabelNodeClaim: "my-claim"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewProvider(newMockServerClient(), "test-cluster")
+			server, _, err := p.Create(context.Background(), CreateOpts{
+				Name: "my-claim", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1},
+				Labels: spec, NodeClaim: "my-claim", NodePool: tc.nodePool,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range apiv1.ProviderServerLabels {
+				got, ok := server.Labels[k]
+				if want, set := tc.want[k]; ok != set || got != want {
+					t.Errorf("server label %s = %q (set: %v), want %q (set: %v)", k, got, ok, want, set)
+				}
+			}
+			if server.Labels["env"] != "prod" {
+				t.Errorf("user label env = %q, want prod", server.Labels["env"])
+			}
+		})
 	}
 }
 
@@ -353,7 +395,7 @@ func TestFormatProviderID(t *testing.T) {
 func TestCreate_ClusterLabelApplied(t *testing.T) {
 	client := newMockServerClient()
 	p := NewProvider(client, "test-cluster")
-	server, err := p.Create(context.Background(), CreateOpts{
+	server, _, err := p.Create(context.Background(), CreateOpts{
 		Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1},
 	})
 	if err != nil {
@@ -384,7 +426,7 @@ func TestCreate_WaitsForActionsAndSetsPublicNet(t *testing.T) {
 	waiter := &mockActionWaiter{}
 	p := NewProviderWithWaiter(client, "test-cluster", waiter)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1},
 		EnablePublicIPv4: false, EnablePublicIPv6: true,
 	})
@@ -419,7 +461,7 @@ func TestCreate_MapsCapacityError(t *testing.T) {
 	client := newMockServerClient()
 	client.createErr = hcloud.Error{Code: hcloud.ErrorCodeResourceUnavailable}
 	p := NewProvider(client, "test-cluster")
-	_, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
+	_, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
 	if !karpcp.IsInsufficientCapacityError(err) {
 		t.Errorf("expected InsufficientCapacityError, got %v", err)
 	}
@@ -463,7 +505,7 @@ func TestCreate_FailedWaitReturnsAcceptedServer(t *testing.T) {
 		client.action = &hcloud.Action{ID: 1}
 		p := NewProviderWithWaiter(client, "test-cluster", &mockActionWaiter{err: waitErr})
 		before := waitFailures(t, reason)
-		server, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
+		server, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
 		if err != nil || server == nil || server.ID != 100 {
 			t.Fatalf("%s: Create = (%v, %v), want the accepted server 100 and no error", reason, server, err)
 		}
@@ -490,7 +532,7 @@ func TestCreate_FailedActionServerGoneIsCapacityError(t *testing.T) {
 		}
 		p := NewProviderWithWaiter(client, "test-cluster", waiter)
 		before := waitFailures(t, "failed")
-		server, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
+		server, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}})
 		if server != nil {
 			t.Fatalf("%s: Create returned server %d, want none: hcloud removed it", code, server.ID)
 		}
@@ -515,7 +557,7 @@ func TestCreate_WaitsForNextActions(t *testing.T) {
 	client.nextActions = []*hcloud.Action{{ID: 2}, {ID: 3}}
 	waiter := &mockActionWaiter{}
 	p := NewProviderWithWaiter(client, "test-cluster", waiter)
-	if _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}}); err != nil {
+	if _, _, err := p.Create(context.Background(), CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if waiter.waited != 2 {
@@ -656,7 +698,7 @@ func TestCreate_SpreadStrategy_CreatesPG(t *testing.T) {
 	pgc := newMockPlacementGroupClient()
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name:                   "n",
 		ServerType:             "cx22",
 		Location:               "nbg1",
@@ -690,7 +732,7 @@ func TestCreate_SpreadStrategy_EmptyStrategy_CreatesPG(t *testing.T) {
 	pgc := newMockPlacementGroupClient()
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name:       "n",
 		ServerType: "cx22",
 		Location:   "nbg1",
@@ -713,7 +755,7 @@ func TestCreate_NoneStrategy_NoPG(t *testing.T) {
 	pgc := newMockPlacementGroupClient()
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name:                   "n",
 		ServerType:             "cx22",
 		Location:               "nbg1",
@@ -744,7 +786,7 @@ func TestCreate_SpreadStrategy_ReusesPG(t *testing.T) {
 	}
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name:                   "n",
 		ServerType:             "cx22",
 		Location:               "nbg1",
@@ -772,7 +814,7 @@ func TestCreate_SpreadStrategy_EmptyNodePool(t *testing.T) {
 	pgc := newMockPlacementGroupClient()
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 
-	_, err := p.Create(context.Background(), CreateOpts{
+	_, _, err := p.Create(context.Background(), CreateOpts{
 		Name:                   "n",
 		ServerType:             "cx22",
 		Location:               "nbg1",
@@ -801,7 +843,7 @@ func TestCreate_SpreadStrategy_ConcurrentCreatesShareOneGroup(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if _, err := p.Create(context.Background(), CreateOpts{
+			if _, _, err := p.Create(context.Background(), CreateOpts{
 				Name: fmt.Sprintf("n-%d", i), ServerType: "cx22", Location: "nbg1",
 				Image: &hcloud.Image{ID: 1}, NodePool: "burst", PlacementGroupStrategy: "spread",
 			}); err != nil {
@@ -831,17 +873,17 @@ func TestCreate_SpreadStrategy_ForgetsGroupOnNotFound(t *testing.T) {
 	p := NewProviderWithPlacementGroups(sc, pgc, "test-cluster", nil)
 	opts := CreateOpts{Name: "n", ServerType: "cx22", Location: "nbg1", Image: &hcloud.Image{ID: 1}, NodePool: "pool"}
 
-	if _, err := p.Create(context.Background(), opts); err != nil {
+	if _, _, err := p.Create(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	// The group disappears out of band; the next create fails on the stale ID.
 	pgc.groups = nil
 	sc.createErr = hcloud.Error{Code: hcloud.ErrorCodeNotFound, Message: "placement group not found"}
-	if _, err := p.Create(context.Background(), opts); err == nil {
+	if _, _, err := p.Create(context.Background(), opts); err == nil {
 		t.Fatal("expected the create on a deleted group to fail")
 	}
 	sc.createErr = nil
-	if _, err := p.Create(context.Background(), opts); err != nil {
+	if _, _, err := p.Create(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	if pgc.createCalls != 2 {
@@ -874,7 +916,7 @@ func TestCreate_SpreadStrategy_RollsOverToIndexedGroups(t *testing.T) {
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", nil)
 
 	for i := 0; i < 25; i++ {
-		if _, err := p.Create(context.Background(), spreadOpts(fmt.Sprintf("n-%d", i), "pool")); err != nil {
+		if _, _, err := p.Create(context.Background(), spreadOpts(fmt.Sprintf("n-%d", i), "pool")); err != nil {
 			t.Fatalf("create %d: %v", i, err)
 		}
 	}
@@ -908,12 +950,12 @@ func TestCreate_FailedActionServerGoneReleasesPlacementGroupSlot(t *testing.T) {
 	}
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", waiter)
 
-	if _, err := p.Create(context.Background(), spreadOpts("n-0", "pool")); !karpcp.IsInsufficientCapacityError(err) {
+	if _, _, err := p.Create(context.Background(), spreadOpts("n-0", "pool")); !karpcp.IsInsufficientCapacityError(err) {
 		t.Fatalf("first Create error = %v, want insufficient capacity", err)
 	}
 	waiter.err, waiter.then = nil, nil
 	lists := pgc.listCalls
-	if _, err := p.Create(context.Background(), spreadOpts("n-1", "pool")); err != nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("n-1", "pool")); err != nil {
 		t.Fatal(err)
 	}
 	if got := sc.lastOpts.PlacementGroup.ID; got != 1 || pgc.createCalls != 0 {
@@ -939,7 +981,7 @@ func TestCreate_SpreadStrategy_PicksLeastFullGroup(t *testing.T) {
 	}
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", nil)
 
-	if _, err := p.Create(context.Background(), spreadOpts("n", "pool")); err != nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("n", "pool")); err != nil {
 		t.Fatal(err)
 	}
 	if got := sc.lastOpts.PlacementGroup.ID; got != 3 {
@@ -963,7 +1005,7 @@ func TestCreate_SpreadStrategy_IgnoresOtherPoolsGroups(t *testing.T) {
 	}
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", nil)
 
-	if _, err := p.Create(context.Background(), spreadOpts("n", "a")); err != nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("n", "a")); err != nil {
 		t.Fatal(err)
 	}
 	if got := sc.lastOpts.PlacementGroup.ID; got == 7 {
@@ -981,7 +1023,7 @@ func TestCreate_SpreadStrategy_OverflowOnCreateError(t *testing.T) {
 	sc.pgs = pgc
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", nil)
 
-	if _, err := p.Create(context.Background(), spreadOpts("first", "pool")); err != nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("first", "pool")); err != nil {
 		t.Fatal(err)
 	}
 	// The group fills behind the cache's back: it believes one member.
@@ -989,7 +1031,7 @@ func TestCreate_SpreadStrategy_OverflowOnCreateError(t *testing.T) {
 		pgc.groups[0].Servers = append(pgc.groups[0].Servers, id)
 	}
 
-	server, err := p.Create(context.Background(), spreadOpts("second", "pool"))
+	server, _, err := p.Create(context.Background(), spreadOpts("second", "pool"))
 	if err != nil {
 		t.Fatalf("create after the group filled: %v", err)
 	}
@@ -1005,7 +1047,7 @@ func TestCreate_SpreadStrategy_OverflowOnCreateError(t *testing.T) {
 
 	// The full group stays marked full: the next create goes straight to group 1.
 	before := sc.createCalls
-	if _, err := p.Create(context.Background(), spreadOpts("third", "pool")); err != nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("third", "pool")); err != nil {
 		t.Fatal(err)
 	}
 	if sc.createCalls-before != 1 || sc.lastOpts.PlacementGroup.ID != pgc.groups[1].ID {
@@ -1021,7 +1063,7 @@ func TestCreate_SpreadStrategy_OverflowRetriesOnlyOnce(t *testing.T) {
 	p := NewProviderWithPlacementGroups(sc, pgc, "c", nil)
 	sc.createErr = hcloud.Error{Code: hcloud.ErrorCodePlacementError, Message: "placement failed"}
 
-	if _, err := p.Create(context.Background(), spreadOpts("n", "pool")); err == nil {
+	if _, _, err := p.Create(context.Background(), spreadOpts("n", "pool")); err == nil {
 		t.Fatal("expected the second placement_error to be returned")
 	}
 	if sc.createCalls != 2 {
@@ -1043,7 +1085,7 @@ func TestCreate_ExplicitPlacementGroupIDs(t *testing.T) {
 	opts := spreadOpts("n", "pool")
 	opts.PlacementGroupIDs = []int64{41, 42}
 
-	if _, err := p.Create(context.Background(), opts); err != nil {
+	if _, _, err := p.Create(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	if got := sc.lastOpts.PlacementGroup.ID; got != 42 {
@@ -1057,7 +1099,7 @@ func TestCreate_ExplicitPlacementGroupIDs(t *testing.T) {
 		}
 	}
 	p.forgetPlacementGroups(pgPoolKey(opts, ""))
-	_, err := p.Create(context.Background(), opts)
+	_, _, err := p.Create(context.Background(), opts)
 	if !errors.Is(err, ErrPlacementGroupsFull) {
 		t.Errorf("full explicit groups: err = %v, want ErrPlacementGroupsFull", err)
 	}
@@ -1078,7 +1120,7 @@ func TestCreate_ExplicitPlacementGroupIDs_WithStrategyNone(t *testing.T) {
 	opts.PlacementGroupStrategy = "none"
 	opts.PlacementGroupIDs = []int64{41}
 
-	if _, err := p.Create(context.Background(), opts); err != nil {
+	if _, _, err := p.Create(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	if sc.lastOpts.PlacementGroup == nil || sc.lastOpts.PlacementGroup.ID != 41 {
@@ -1099,12 +1141,15 @@ func TestCreate_RetryAfterLostResultAdoptsServer(t *testing.T) {
 	sc.action = &hcloud.Action{ID: 1}
 	p := NewProviderWithWaiter(sc, "test-cluster", &mockActionWaiter{})
 
-	if _, err := p.Create(context.Background(), nodeClaimOpts("nc-1")); err != nil {
+	if _, _, err := p.Create(context.Background(), nodeClaimOpts("nc-1")); err != nil {
 		t.Fatalf("first attempt: %v", err)
 	}
-	server, err := p.Create(context.Background(), nodeClaimOpts("nc-1"))
+	server, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-1"))
 	if err != nil {
 		t.Fatalf("retry: %v", err)
+	}
+	if !adopted {
+		t.Error("the retry did not report the server as adopted")
 	}
 	if sc.createCalls != 1 {
 		t.Errorf("hcloud create called %d times, want 1: the retry created a duplicate", sc.createCalls)
@@ -1141,11 +1186,11 @@ func TestCreate_AdoptsOnUniquenessError(t *testing.T) {
 	sc.servers[7] = existing
 	p := NewProvider(&racingServerClient{mockServerClient: sc}, "test-cluster")
 
-	got, err := p.Create(context.Background(), nodeClaimOpts("nc-2"))
+	got, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-2"))
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if got.ID != 7 || len(sc.servers) != 1 {
+	if got.ID != 7 || !adopted || len(sc.servers) != 1 {
 		t.Errorf("got server %d with %d servers, want server 7 adopted", got.ID, len(sc.servers))
 	}
 }
@@ -1159,8 +1204,8 @@ func TestCreate_PreCreateLookupAdopts(t *testing.T) {
 	sc.servers[9] = existing
 	p := NewProvider(sc, "test-cluster")
 
-	got, err := p.Create(context.Background(), nodeClaimOpts("nc-3"))
-	if err != nil || got.ID != 9 || sc.createCalls != 0 {
+	got, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-3"))
+	if err != nil || got.ID != 9 || !adopted || sc.createCalls != 0 {
 		t.Fatalf("got %v, err %v, creates %d; want server 9 adopted without a create", got, err, sc.createCalls)
 	}
 }
@@ -1178,11 +1223,11 @@ func TestCreate_DoesNotAdoptOtherClustersOrDeletingServers(t *testing.T) {
 	sc.servers[11], sc.servers[12] = other, deleting
 	p := NewProvider(sc, "test-cluster")
 
-	got, err := p.Create(context.Background(), nodeClaimOpts("nc-4"))
+	got, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-4"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID == 11 || got.ID == 12 || sc.createCalls != 1 {
+	if got.ID == 11 || got.ID == 12 || adopted || sc.createCalls != 1 {
 		t.Errorf("adopted server %d (creates %d); want a fresh server", got.ID, sc.createCalls)
 	}
 }
@@ -1193,12 +1238,174 @@ func TestCreate_LookupFailureFailsCreate(t *testing.T) {
 	sc := newMockServerClient()
 	sc.listErr = errors.New("rate limited")
 	p := NewProvider(sc, "test-cluster")
-	if _, err := p.Create(context.Background(), nodeClaimOpts("nc-5")); err == nil {
+	if _, _, err := p.Create(context.Background(), nodeClaimOpts("nc-5")); err == nil {
 		t.Fatal("expected the lookup failure to fail the create")
 	}
 	if sc.createCalls != 0 {
 		t.Errorf("created a server without knowing whether one exists")
 	}
+}
+
+// A new server records the NodeClass hash it is built from, with the hashing
+// scheme, so a later attempt that adopts it can tell which spec it booted (#145).
+func TestCreate_RecordsNodeClassHashOnServer(t *testing.T) {
+	p := NewProvider(newMockServerClient(), "test-cluster")
+	opts := nodeClaimOpts("nc-h")
+	opts.NodeClassHash = "0123456789abcdef"
+	server, adopted, err := p.Create(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted {
+		t.Error("a new server was reported as adopted")
+	}
+	if got := server.Labels[apiv1.ServerLabelNodeClassHash]; got != "0123456789abcdef" {
+		t.Errorf("hash label = %q", got)
+	}
+	if got := server.Labels[apiv1.ServerLabelNodeClassHashVersion]; got != apiv1.NodeClassHashVersion {
+		t.Errorf("hash version label = %q, want %q", got, apiv1.NodeClassHashVersion)
+	}
+}
+
+// resentPostClient stands for a POST whose response timed out and that
+// hcloud-go re-sent: hcloud created the server for the first copy, and the copy
+// meets the stockout that server caused (hcloud checking stock before the name),
+// or fails in another way set by err. hide keeps the server out of the first
+// hideLists lists after the create, as a List that has not caught up.
+type resentPostClient struct {
+	*mockServerClient
+	err       error
+	hideLists int
+	// onCreate runs after hcloud created the server, e.g. to cancel the caller.
+	onCreate func()
+	created  int64
+}
+
+func (r *resentPostClient) Create(ctx context.Context, opts hcloud.ServerCreateOpts) (hcloud.ServerCreateResult, *hcloud.Response, error) {
+	res, _, err := r.mockServerClient.Create(ctx, opts)
+	if err != nil {
+		return res, nil, err
+	}
+	r.created = res.Server.ID
+	if r.onCreate != nil {
+		r.onCreate()
+	}
+	return hcloud.ServerCreateResult{}, nil, r.err
+}
+
+func (r *resentPostClient) AllWithOpts(ctx context.Context, opts hcloud.ServerListOpts) ([]*hcloud.Server, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out, err := r.mockServerClient.AllWithOpts(ctx, opts)
+	if r.created != 0 && r.hideLists > 0 {
+		r.hideLists--
+		return slices.DeleteFunc(out, func(s *hcloud.Server) bool { return s.ID == r.created }), err
+	}
+	return out, err
+}
+
+var errStockout = hcloud.Error{Code: hcloud.ErrorCodeResourceUnavailable, Message: "server type cx22 unavailable in nbg1"}
+
+// A capacity error can answer a re-sent POST whose first copy created the
+// server. Core deletes the NodeClaim on a capacity error, so Create looks the
+// NodeClaim's server up first and adopts it (#146).
+func TestCreate_CapacityErrorAdoptsTheNodeClaimsServer(t *testing.T) {
+	sc := &resentPostClient{mockServerClient: newMockServerClient(), err: errStockout}
+	p := NewProvider(sc, "test-cluster")
+	got, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-c"))
+	if err != nil {
+		t.Fatalf("Create = %v, want the server created for the NodeClaim", err)
+	}
+	if !adopted || got.ID != sc.created || len(sc.servers) != 1 {
+		t.Errorf("got server %d (adopted %v) with %d servers, want server %d adopted alone", got.ID, adopted, len(sc.servers), sc.created)
+	}
+}
+
+// What the lookup after a capacity error may and may not conclude (#146).
+func TestCreate_CapacityErrorLookup(t *testing.T) {
+	t.Run("genuine stockout: one extra list, the offering is quarantined", func(t *testing.T) {
+		sc := newMockServerClient()
+		sc.createErr = errStockout
+		p := NewProvider(sc, "test-cluster")
+		_, _, err := p.Create(context.Background(), nodeClaimOpts("nc-g"))
+		if !karpcp.IsInsufficientCapacityError(err) {
+			t.Fatalf("err = %v, want insufficient capacity", err)
+		}
+		if st, loc, ok := QuarantineTarget(err); !ok || st != "cx22" || loc != "nbg1" {
+			t.Errorf("QuarantineTarget = %s, %s, %v, want cx22, nbg1", st, loc, ok)
+		}
+		if sc.listCalls != 2 {
+			t.Errorf("%d list calls, want 2: the pre-create lookup and one after the capacity error", sc.listCalls)
+		}
+	})
+	t.Run("the lookup fails: retryable, not a capacity error", func(t *testing.T) {
+		sc := &resentPostClient{mockServerClient: newMockServerClient(), err: errStockout}
+		sc.onCreate = func() {
+			sc.listErr = hcloud.Error{Code: hcloud.ErrorCodeRateLimitExceeded, Message: "rate limit exceeded"}
+		}
+		p := NewProvider(sc, "test-cluster")
+		_, _, err := p.Create(context.Background(), nodeClaimOpts("nc-f"))
+		if err == nil || karpcp.IsInsufficientCapacityError(err) {
+			t.Fatalf("err = %v, want a plain error: core must not delete a NodeClaim whose server may exist", err)
+		}
+		if _, _, ok := QuarantineTarget(err); ok {
+			t.Error("quarantined the offering on an answer that was not checked")
+		}
+		// The create error leads the chain, so the error metric keeps its code.
+		if errorCode(err) != string(hcloud.ErrorCodeResourceUnavailable) || !strings.Contains(err.Error(), "rate_limit_exceeded") {
+			t.Errorf("err = %v (code %s), want the create error's code and the lookup error", err, errorCode(err))
+		}
+	})
+	t.Run("the caller is cancelled: retryable, not a capacity error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sc := &resentPostClient{mockServerClient: newMockServerClient(), err: errStockout, onCreate: cancel}
+		p := NewProvider(sc, "test-cluster")
+		_, _, err := p.Create(ctx, nodeClaimOpts("nc-x"))
+		if err == nil || karpcp.IsInsufficientCapacityError(err) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want a plain error carrying context.Canceled", err)
+		}
+	})
+	t.Run("the list lags: the capacity error stands, the orphan sweep is the backstop", func(t *testing.T) {
+		sc := &resentPostClient{mockServerClient: newMockServerClient(), err: errStockout, hideLists: 1}
+		p := NewProvider(sc, "test-cluster")
+		_, _, err := p.Create(context.Background(), nodeClaimOpts("nc-l"))
+		if !karpcp.IsInsufficientCapacityError(err) || len(sc.servers) != 1 {
+			t.Fatalf("err = %v with %d servers, want insufficient capacity and the server left for the sweep", err, len(sc.servers))
+		}
+	})
+	t.Run("only this cluster's server for this NodeClaim, not one being deleted", func(t *testing.T) {
+		sc := newMockServerClient()
+		other := ownedServer(11, "nc-s")
+		other.Labels[apiv1.ServerLabelCluster] = "other-cluster"
+		other.Labels[apiv1.ServerLabelNodeClaim] = "nc-s"
+		deleting := ownedServer(12, "nc-s")
+		deleting.Labels[apiv1.ServerLabelNodeClaim] = "nc-s"
+		deleting.Status = hcloud.ServerStatusDeleting
+		sibling := ownedServer(13, "nc-other")
+		sibling.Labels[apiv1.ServerLabelNodeClaim] = "nc-other"
+		sc.servers[11], sc.servers[12], sc.servers[13] = other, deleting, sibling
+		sc.createErr = errStockout
+		p := NewProvider(sc, "test-cluster")
+		got, adopted, err := p.Create(context.Background(), nodeClaimOpts("nc-s"))
+		if !karpcp.IsInsufficientCapacityError(err) || got != nil || adopted {
+			t.Fatalf("got %v (adopted %v), err %v; want insufficient capacity, nothing adopted", got, adopted, err)
+		}
+	})
+	t.Run("quota and terminal errors are not looked up", func(t *testing.T) {
+		for _, code := range []hcloud.ErrorCode{hcloud.ErrorCodeResourceLimitExceeded, hcloud.ErrorCodeUnauthorized} {
+			sc := newMockServerClient()
+			sc.createErr = hcloud.Error{Code: code, Message: string(code)}
+			p := NewProvider(sc, "test-cluster")
+			_, _, err := p.Create(context.Background(), nodeClaimOpts("nc-q"))
+			var ce *karpcp.CreateError
+			if !errors.As(err, &ce) || sc.listCalls != 1 {
+				t.Errorf("%s: err %v after %d list calls, want a CreateError after the pre-create lookup only "+
+					"(core retries those, and the next attempt's lookup adopts)", code, err, sc.listCalls)
+			}
+		}
+	})
 }
 
 func TestDelete_ProtectedServerExplainsTheFix(t *testing.T) {

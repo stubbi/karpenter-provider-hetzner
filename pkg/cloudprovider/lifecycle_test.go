@@ -2,6 +2,7 @@ package cloudprovider_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,9 +57,21 @@ type lifecycleHarness struct {
 	wait  *clockWaiter
 	cp    *cloudprovider.CloudProvider
 	ctrl  *lifecycle.Controller
+
+	// What a provider process is built from; see restartProcess.
+	serverTypes []*hcloud.ServerType
+	servers     instance.ServerClient
+	types       *instancetype.Provider
 }
 
 func newLifecycleHarness(t *testing.T) *lifecycleHarness {
+	t.Helper()
+	return newLifecycleHarnessFor(t, baselineNodeClass(), []*hcloud.ServerType{cx22Type()})
+}
+
+// newLifecycleHarnessFor is newLifecycleHarness with the given NodeClass and
+// server types.
+func newLifecycleHarnessFor(t *testing.T, nodeClass *apiv1.HCloudNodeClass, serverTypes []*hcloud.ServerType) *lifecycleHarness {
 	t.Helper()
 	_ = apiv1.SchemeBuilder.AddToScheme(scheme.Scheme)
 	clk := clocktesting.NewFakeClock(time.Now())
@@ -68,7 +81,7 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 	// counts from here. The fake client leaves it unset.
 	claim.CreationTimestamp = metav1.NewTime(clk.Now())
 	kube := fake.NewClientBuilder().WithScheme(scheme.Scheme).
-		WithObjects(baselineNodeClass(), claim).
+		WithObjects(nodeClass, claim).
 		WithStatusSubresource(&karpv1.NodeClaim{}).
 		WithIndex(&corev1.Node{}, "spec.providerID", func(o client.Object) []string {
 			return []string{o.(*corev1.Node).Spec.ProviderID}
@@ -91,13 +104,23 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 		Build()
 	fsc := &fakeServerClient{servers: map[int64]*hcloud.Server{}, withAction: true}
 	wait := &clockWaiter{clk: clk}
-	cp := cloudprovider.NewCloudProvider(kube,
-		instance.NewProviderWithWaiter(fsc, "test-cluster", wait),
-		instancetype.NewProvider(&fakeServerTypeClient{types: []*hcloud.ServerType{cx22Type()}}),
-		imagefamily.NewProvider(&fakeImageClient{images: []*hcloud.Image{{ID: 42, Description: "Ubuntu 24.04", Architecture: hcloud.ArchitectureX86}}}))
-	h := &lifecycleHarness{clk: clk, start: clk.Now(), kube: kube, fsc: fsc, wait: wait, cp: cp}
-	h.restart()
+	h := &lifecycleHarness{clk: clk, start: clk.Now(), kube: kube, fsc: fsc, wait: wait,
+		serverTypes: serverTypes, servers: fsc}
+	h.restartProcess()
 	return h
+}
+
+// restartProcess replaces the provider process as well as core's controller:
+// the provider's in-memory caches (the unavailable cache among them) start
+// empty, as after a restart or a leader handover. The hcloud project and the
+// API server objects stay.
+func (h *lifecycleHarness) restartProcess() {
+	h.types = instancetype.NewProvider(&fakeServerTypeClient{types: h.serverTypes})
+	h.cp = cloudprovider.NewCloudProvider(h.kube,
+		instance.NewProviderWithWaiter(h.servers, "test-cluster", h.wait),
+		h.types,
+		imagefamily.NewProvider(&fakeImageClient{images: []*hcloud.Image{{ID: 42, Description: "Ubuntu 24.04", Architecture: hcloud.ArchitectureX86}}}))
+	h.restart()
 }
 
 // restart replaces the lifecycle controller, dropping what core keeps in memory
@@ -253,5 +276,150 @@ func TestLifecycle_CancelledWaitAdoptedAfterRestart(t *testing.T) {
 	if got := h.providerID(t); got != instance.FormatProviderID(100) || len(h.fsc.servers) != 1 {
 		t.Fatalf("provider ID %q with %d servers, want server 100 adopted alone", got, len(h.fsc.servers))
 	}
+	h.runToEnd(t)
+}
+
+// nodeClaim returns the stored NodeClaim.
+func (h *lifecycleHarness) nodeClaim(t *testing.T) *karpv1.NodeClaim {
+	t.Helper()
+	nc := &karpv1.NodeClaim{}
+	if err := h.kube.Get(context.Background(), client.ObjectKey{Name: "claim"}, nc); err != nil {
+		t.Fatal(err)
+	}
+	return nc
+}
+
+// cancelledLaunch runs a launch whose context is cancelled during the boot wait,
+// so hcloud holds the server but core never stores its provider ID.
+func (h *lifecycleHarness) cancelledLaunch(t *testing.T) *hcloud.Server {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.wait.took, h.wait.err, h.wait.then = time.Minute, context.Canceled, cancel
+	h.reconcile(t, ctx)
+	h.wait.took, h.wait.err, h.wait.then = 0, nil, nil
+	if got := h.providerID(t); got != "" {
+		t.Fatalf("provider ID %q persisted through a cancelled context; the test needs the write to fail", got)
+	}
+	return onlyServer(t, h.fsc)
+}
+
+// #145 through core's lifecycle controller: the process that created the server
+// had quarantined cx22 everywhere and cx32 in fsn1, so the server is cx32 in
+// nbg1. After a restart the cache is empty and the selection is cx22. The stored
+// NodeClaim, whose labels registration copies onto the Node, must describe the
+// server it adopted.
+func TestLifecycle_RestartAdoptsTheServerAsItIs(t *testing.T) {
+	nc := adoptNodeClass()
+	h := newLifecycleHarnessFor(t, nc, adoptTypes())
+	h.types.MarkUnavailable("cx22", "fsn1")
+	h.types.MarkUnavailable("cx22", "nbg1")
+	h.types.MarkUnavailable("cx32", "fsn1")
+	s := h.cancelledLaunch(t)
+	if s.ServerType.Name != "cx32" || s.Location.Name != "nbg1" {
+		t.Fatalf("created %s in %s, want cx32 in nbg1", s.ServerType.Name, s.Location.Name)
+	}
+
+	h.restartProcess()
+	h.reconcile(t, context.Background())
+	stored := h.nodeClaim(t)
+	if stored.Status.ProviderID != instance.FormatProviderID(s.ID) {
+		t.Fatalf("provider ID %q, want server %d adopted", stored.Status.ProviderID, s.ID)
+	}
+	onlyServer(t, h.fsc)
+	wantDescribes(t, stored, "cx32", "nbg1")
+	if got := stored.Annotations[apiv1.AnnotationNodeClassHash]; got != nc.Hash() {
+		t.Errorf("hash %s, want %s", got, nc.Hash())
+	}
+	if reason, err := h.cp.IsDrifted(context.Background(), stored); err != nil || reason != "" {
+		t.Errorf("IsDrifted = %q, %v, want no drift", reason, err)
+	}
+	h.runToEnd(t)
+}
+
+// lostResponse is the lost-response path of #145 without a restart. The first
+// POST creates the server and answers uniqueness_error, as the copy hcloud-go
+// re-sends after a response timeout does when hcloud checks the name first, and
+// the lookup after it does not show the server yet (List lags). The attempt
+// fails with a retryable error and core calls Create again.
+type lostResponse struct {
+	*fakeServerClient
+	lost bool
+	hide int64
+}
+
+func (l *lostResponse) Create(ctx context.Context, opts hcloud.ServerCreateOpts) (hcloud.ServerCreateResult, *hcloud.Response, error) {
+	if l.lost {
+		return l.fakeServerClient.Create(ctx, opts)
+	}
+	l.lost = true
+	res, _, err := l.fakeServerClient.Create(ctx, opts)
+	if err != nil {
+		return res, nil, err
+	}
+	l.hide = res.Server.ID
+	return hcloud.ServerCreateResult{}, nil, hcloud.Error{Code: hcloud.ErrorCodeUniquenessError, Message: "server name is already used"}
+}
+
+func (l *lostResponse) AllWithOpts(ctx context.Context, opts hcloud.ServerListOpts) ([]*hcloud.Server, error) {
+	out, err := l.fakeServerClient.AllWithOpts(ctx, opts)
+	if l.hide != 0 {
+		hidden := l.hide
+		l.hide = 0
+		out = slices.DeleteFunc(out, func(s *hcloud.Server) bool { return s.ID == hidden })
+	}
+	return out, err
+}
+
+// The first attempt creates cx22 in nbg1 (fsn1 quarantined) and loses the
+// response; before the retry, another NodeClaim's stockout quarantines cx22 in
+// nbg1, so the retry selects cx32. It adopts the cx22 server and must describe it.
+func TestLifecycle_LostResponseAdoptsTheServerAsItIs(t *testing.T) {
+	h := newLifecycleHarnessFor(t, adoptNodeClass(), adoptTypes())
+	h.servers = &lostResponse{fakeServerClient: h.fsc}
+	h.restartProcess()
+	h.types.MarkUnavailable("cx22", "fsn1")
+	h.reconcile(t, context.Background())
+	if got := h.providerID(t); got != "" {
+		t.Fatalf("provider ID %q after the lost response", got)
+	}
+	s := onlyServer(t, h.fsc)
+	if s.ServerType.Name != "cx22" || s.Location.Name != "nbg1" {
+		t.Fatalf("created %s in %s, want cx22 in nbg1", s.ServerType.Name, s.Location.Name)
+	}
+
+	h.types.MarkUnavailable("cx22", "nbg1")
+	h.reconcile(t, context.Background())
+	stored := h.nodeClaim(t)
+	if stored.Status.ProviderID != instance.FormatProviderID(s.ID) {
+		t.Fatalf("provider ID %q, want server %d adopted", stored.Status.ProviderID, s.ID)
+	}
+	onlyServer(t, h.fsc)
+	wantDescribes(t, stored, "cx22", "nbg1")
+	h.runToEnd(t)
+}
+
+// #146 through core's lifecycle controller: after a restart every offering is
+// quarantined. Core deletes a NodeClaim on the capacity error an empty
+// selection returns, which would leave the server to the orphan sweep; Create
+// adopts the server instead, and the NodeClaim keeps it.
+func TestLifecycle_EmptySelectionAdoptsTheServer(t *testing.T) {
+	h := newLifecycleHarnessFor(t, adoptNodeClass(), adoptTypes())
+	s := h.cancelledLaunch(t)
+
+	h.restartProcess()
+	for _, it := range []string{"cx22", "cx32"} {
+		for _, loc := range []string{"fsn1", "nbg1"} {
+			h.types.MarkUnavailable(it, loc)
+		}
+	}
+	if !h.reconcile(t, context.Background()) {
+		t.Fatal("the NodeClaim was already gone")
+	}
+	stored := h.nodeClaim(t)
+	if stored.Status.ProviderID != instance.FormatProviderID(s.ID) {
+		t.Fatalf("provider ID %q, want server %d adopted", stored.Status.ProviderID, s.ID)
+	}
+	wantDescribes(t, stored, s.ServerType.Name, s.Location.Name)
 	h.runToEnd(t)
 }
