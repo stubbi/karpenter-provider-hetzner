@@ -134,6 +134,12 @@ python3 trace.py tight-fresh     # a counterexample, one step per line
 
 `WORKERS` (default 4) sets TLC's workers; output goes to `out/NAME.txt`.
 
+Each config declares its result in one `\* expect: exit STATUS, LINE` line: the
+exit status TLC must return (0 when nothing is violated, 12 when an invariant is)
+and a line it must print. `run.sh` exits 0 only when both match. So a `tight-*`
+run passes only on its declared violation, and a Docker or Java failure, a parse
+error or a different verdict fails every run.
+
 ## Results
 
 TLC 2.19 with 4 workers on an Apple M4 Pro; times are wall clock. Constants for
