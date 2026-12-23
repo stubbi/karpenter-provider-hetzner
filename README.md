@@ -53,6 +53,8 @@ A `NodePool` references an `HCloudNodeClass`. When pods are unschedulable, Karpe
 
 You need a Hetzner Cloud API token with read/write access and a Kubernetes cluster on Hetzner (the [hcloud Cloud Controller Manager](https://github.com/hetznercloud/hcloud-cloud-controller-manager) should set node provider IDs as `hcloud://<id>`).
 
+Run the CCM at v1.35.0 or later with `HCLOUD_INSTANCES_ZONE_LABEL_ENABLED=false`. Otherwise it labels nodes with the legacy datacenter (`nbg1-dc3`) instead of the location this provider uses, so Karpenter prices them at zero and never replaces them with cheaper nodes. See [hcloud CCM zone label](docs/ccm-zone-label.md) for the setting per cluster manager and for migrating an existing cluster.
+
 ```bash
 kubectl create secret generic hcloud-token \
   --namespace kube-system \
@@ -143,7 +145,7 @@ Provisioned nodes carry, in addition to the well-known Karpenter labels:
 
 | Label | Example | Meaning |
 |-------|---------|---------|
-| `topology.kubernetes.io/zone` | `nbg1` | Hetzner location |
+| `topology.kubernetes.io/zone` | `nbg1` | Hetzner location (requires the [CCM zone label setting](docs/ccm-zone-label.md)) |
 | `node.kubernetes.io/instance-type` | `cax21` | Hetzner server type |
 | `karpenter.hetzner.cloud/server-family` | `cax` | Type family (cx/cpx/cax/ccx) |
 | `karpenter.hetzner.cloud/cpu-type` | `shared` | `shared` or `dedicated` |
