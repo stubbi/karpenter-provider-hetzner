@@ -49,6 +49,10 @@ func TestHashController(t *testing.T) {
 		claimFor("old-scheme", "default", map[string]string{
 			apiv1.AnnotationNodeClassHash: "x", apiv1.AnnotationNodeClassHashVersion: "v0"}),
 		claimFor("current-scheme", "default", launchedWith),
+		claimFor("adopted-unknown", "default", map[string]string{
+			apiv1.AnnotationNodeClassHash:        apiv1.NodeClassHashUnknown,
+			apiv1.AnnotationNodeClassHashVersion: apiv1.NodeClassHashVersion,
+		}),
 		claimFor("other-class", "other", nil),
 	).Build()
 
@@ -83,6 +87,11 @@ func TestHashController(t *testing.T) {
 	// overwriting it would erase the very edit drift exists to detect.
 	if got := getClaim(t, kube, "current-scheme").Annotations[apiv1.AnnotationNodeClassHash]; got != "launched-with-an-older-spec" {
 		t.Errorf("current-scheme NodeClaim was re-stamped to %q", got)
+	}
+	// Nor does a NodeClaim whose adopted server carried no hash of the current scheme
+	// (#145): stamping it would present that server as built from the current spec.
+	if got := getClaim(t, kube, "adopted-unknown").Annotations[apiv1.AnnotationNodeClassHash]; got != apiv1.NodeClassHashUnknown {
+		t.Errorf("adopted-unknown NodeClaim was re-stamped to %q", got)
 	}
 	if got := getClaim(t, kube, "other-class").Annotations; len(got) != 0 {
 		t.Errorf("another NodeClass's NodeClaim was stamped: %v", got)

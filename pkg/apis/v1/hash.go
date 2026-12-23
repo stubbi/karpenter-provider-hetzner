@@ -23,6 +23,15 @@ const (
 	// NodeClassHashVersion is the current hashing scheme. Bump it whenever the
 	// set of hashed fields or their encoding changes.
 	NodeClassHashVersion = "v1"
+
+	// NodeClassHashUnknown is recorded as the hash, under the current version,
+	// for a server Create adopted without a hash of the current scheme on it: one
+	// created by a release before servers carried ServerLabelNodeClassHash, or
+	// under another hashing scheme. Nothing says which spec it booted with, so it
+	// must not be presented as built from the current one. It never equals a
+	// NodeClass's hash, so NodeClass drift replaces the server once; the hash
+	// controller leaves it alone because its version is current.
+	NodeClassHashUnknown = "unknown"
 )
 
 // nodeClassHashInput is the part of the spec that changes how a server is built

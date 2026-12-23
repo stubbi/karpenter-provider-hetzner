@@ -71,9 +71,10 @@ type HCloudNodeClassSpec struct {
 
 	// Labels are extra hcloud labels set on every server. The keys the provider
 	// sets itself (karpenter.sh/managed-by, karpenter.sh/cluster,
-	// karpenter.sh/nodeclaim and karpenter.sh/nodepool) are refused: the
-	// provider would overwrite them on every server it creates.
-	// +kubebuilder:validation:XValidation:message="labels must not set the keys the provider sets on every server: karpenter.sh/managed-by, karpenter.sh/cluster, karpenter.sh/nodeclaim, karpenter.sh/nodepool",rule="!self.exists(k, k in ['karpenter.sh/managed-by','karpenter.sh/cluster','karpenter.sh/nodeclaim','karpenter.sh/nodepool'])"
+	// karpenter.sh/nodeclaim, karpenter.sh/nodepool, karpenter.sh/nodeclass-hash
+	// and karpenter.sh/nodeclass-hash-version) are refused: the provider would
+	// overwrite them on every server it creates.
+	// +kubebuilder:validation:XValidation:message="labels must not set the keys the provider sets on every server: karpenter.sh/managed-by, karpenter.sh/cluster, karpenter.sh/nodeclaim, karpenter.sh/nodepool, karpenter.sh/nodeclass-hash, karpenter.sh/nodeclass-hash-version",rule="!self.exists(k, k in ['karpenter.sh/managed-by','karpenter.sh/cluster','karpenter.sh/nodeclaim','karpenter.sh/nodepool','karpenter.sh/nodeclass-hash','karpenter.sh/nodeclass-hash-version'])"
 	// +optional
 	Labels map[string]string `json:"labels,omitempty"`
 

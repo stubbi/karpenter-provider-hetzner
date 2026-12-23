@@ -21,6 +21,15 @@ const (
 	ServerLabelNodeClaim = "karpenter.sh/nodeclaim"
 	ServerLabelNodePool  = "karpenter.sh/nodepool"
 	ServerValueManagedBy = "karpenter"
+
+	// ServerLabelNodeClassHash and ServerLabelNodeClassHashVersion record on the
+	// server the NodeClass hash it was built from (AnnotationNodeClassHash) and
+	// the hashing scheme that produced it. A later Create attempt that adopts the
+	// server reads them back, so its NodeClaim records the spec the server booted
+	// with rather than the spec current at adoption (#145). hcloud refuses label
+	// keys whose prefix ends in hetzner.cloud, hence karpenter.sh.
+	ServerLabelNodeClassHash        = "karpenter.sh/nodeclass-hash"
+	ServerLabelNodeClassHashVersion = "karpenter.sh/nodeclass-hash-version"
 )
 
 // ProviderServerLabels are the server labels the provider sets itself and finds
@@ -35,6 +44,8 @@ var ProviderServerLabels = []string{
 	ServerLabelCluster,
 	ServerLabelNodeClaim,
 	ServerLabelNodePool,
+	ServerLabelNodeClassHash,
+	ServerLabelNodeClassHashVersion,
 }
 
 // IsProviderServerLabel reports whether key is one of ProviderServerLabels.
